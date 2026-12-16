@@ -161,6 +161,28 @@ async fn enqueue_and_persist_roundtrip() {
 }
 
 #[tokio::test]
+async fn restored_tasks_rebind_and_resume() {
+    let env = TestEnv::new("rebind");
+    let drive = env.drive("demo");
+    let src = env.root.join("rebind.txt");
+    std::fs::write(&src, b"hello rebind").unwrap();
+
+    // 上一次会话：没有 runtime，任务保持 Queued 并落盘。
+    let first = TransferEngine::new(env.options());
+    let id = first.enqueue_upload(drive.clone(), src, "/文档".into());
+    first.save();
+    drop(first);
+
+    // 重启：台账恢复后调用方（GUI）必须把实例重新绑定过来；
+    // 首次绑定的 Queued 任务应自动恢复调度并完成。
+    let mut restored = engine_with_runtime(&env);
+    restored.load();
+    restored.rebind_drives(&[("demo".to_string(), drive)]);
+    let task = wait_state(&restored, &id, TaskState::Done).await;
+    assert_eq!(task.done, 12);
+}
+
+#[tokio::test]
 async fn upload_completes() {
     let env = TestEnv::new("upload");
     let drive = env.drive("demo");

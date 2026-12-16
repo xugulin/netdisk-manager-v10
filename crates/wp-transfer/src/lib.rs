@@ -221,9 +221,18 @@ impl TransferEngine {
 
     /// 启动恢复：Running → Paused，Queued 保留，Done/Failed/Canceled 原样保留。
     ///
-    /// 注意：任务台账只存实例标识，不存驱动对象。启动后旧任务需要重新选择
-    /// 网盘实例才能继续（当前公开 API 没有驱动解析钩子，见汇报中的已知限制）。
+    /// 注意：任务台账只存实例标识，不存驱动对象。启动后需调用
+    /// [`TransferEngine::rebind_drives`] 把任务绑定到当前网盘实例，否则旧任务
+    /// 继续/重试会报「缺少网盘实例」；首次绑定的 Queued 任务会自动重新调度。
     pub fn load(&mut self) {
         self.inner.load();
+    }
+
+    /// 把台账任务按「实例 id」重新绑定到当前网盘实例（启动 / 重建网盘槽位后调用）。
+    ///
+    /// 重新绑定后：重启恢复的任务可以继续/重试；重建实例后旧任务会改用新实例的会话，
+    /// 用户重新登录即可让失败任务恢复。首次绑定且仍为 Queued 的任务会自动调度。
+    pub fn rebind_drives(&self, drives: &[(String, Arc<dyn Drive>)]) {
+        self.inner.rebind_drives(drives);
     }
 }

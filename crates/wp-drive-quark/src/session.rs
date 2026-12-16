@@ -18,7 +18,6 @@ use reqwest::{Method, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -168,6 +167,9 @@ pub struct Api {
     http: reqwest::Client,
     data_dir: Arc<PathBuf>,
     session: Arc<Mutex<Session>>,
+    /// 凭证落盘串行锁：多个并发请求各自捕获滚动 `__puus` 时，避免乱序快照互相覆盖；
+    /// 持锁后重新从 session 取最新快照再写。
+    persist_lock: Arc<Mutex<()>>,
     /// 临时会话（手动 Cookie 校验）只改内存，不写真实凭证文件。
     persist: bool,
 }
@@ -181,6 +183,7 @@ impl Api {
             http,
             data_dir: Arc::new(data_dir),
             session: Arc::new(Mutex::new(session)),
+            persist_lock: Arc::new(Mutex::new(())),
             persist: true,
         })
     }
@@ -191,6 +194,7 @@ impl Api {
             http: self.http.clone(),
             data_dir: self.data_dir.clone(),
             session: Arc::new(Mutex::new(session)),
+            persist_lock: self.persist_lock.clone(),
             persist: false,
         }
     }
@@ -217,16 +221,30 @@ impl Api {
     }
 
     /// 登录态检查：本地凭证存在、字段齐全且未过期。
+    ///
+    /// 注意：本地记录的 `expires_at` 只作提示，不再作为硬门禁。夸克会滚动续发
+    /// `__puus`，而旧实现把关键 Cookie 的最小过期时间只减不增，长传输跨过它后
+    /// 会被本地判定为过期、连 403 刷新兜底都走不到。现在只要必需 Cookie 还在，
+    /// 就交给服务端判定；真过期时服务端返回 401/403，再按 Auth 错误提示重新登录。
     pub fn ensure_valid(&self) -> Result<()> {
         let st = self.session.lock().unwrap_or_else(|e| e.into_inner());
         st.validate().map_err(Error::auth)?;
-        if st.is_valid() {
-            Ok(())
-        } else {
-            Err(Error::auth(
-                "夸克凭证已过期或无效，请重新扫码/粘贴 Cookie 登录",
-            ))
+        if !st.is_valid() {
+            wp_core::log_debug!(
+                "夸克",
+                "本地记录的凭证有效期已过，改由服务端校验（仍尝试请求并刷新滚动 Cookie）"
+            );
         }
+        Ok(())
+    }
+
+    /// 本地记录的凭证有效期是否已过（仅用于决定是否主动刷新派生 `__puus`）。
+    pub fn locally_expired(&self) -> bool {
+        !self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_valid()
     }
 
     /// 整体替换会话（扫码登录成功时）。
@@ -323,12 +341,13 @@ impl Api {
         if !force && self.has_puus() {
             return true;
         }
-        let before = self.cookie_header().contains("__puus=");
         match self.member(true).await {
             Ok(_) => {}
             Err(e) => {
                 wp_core::log_warn!("夸克", "刷新 __puus 失败：{}", wp_core::error::err_line(&e));
-                return before;
+                // 刷新请求本身失败（网络/接口/认证）：返回 false，调用方据此区分
+                // 「刷新失败」与「刷新成功但重试仍被 CDN 拒绝」。
+                return false;
             }
         }
         let has = self.has_puus();
@@ -364,11 +383,6 @@ impl Api {
                 AuthMode::Required => {
                     let st = self.session.lock().unwrap_or_else(|e| e.into_inner());
                     st.validate().map_err(Error::auth)?;
-                    if !st.is_valid() {
-                        return Err(Error::auth(
-                            "夸克凭证已过期或无效，请重新扫码/粘贴 Cookie 登录",
-                        ));
-                    }
                     let c = st.cookie_header();
                     drop(st);
                     if c.is_empty() {
@@ -490,8 +504,18 @@ impl Api {
         if !self.persist {
             return true;
         }
-        let file = st.to_file();
         drop(st);
+        // 串行化凭证写入；持锁后重新取快照，确保落盘的是最新 Cookie，
+        // 不会被后拿锁的旧快照覆盖。Windows 上避免并发写同一临时文件。
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let file = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .to_file();
         if let Err(e) = save_credential_file(&self.data_dir, &file) {
             wp_core::log_warn!(
                 "夸克",
@@ -618,28 +642,9 @@ fn save_credential_file(data_dir: &Path, cf: &CredentialFile) -> Result<()> {
 
 /// 原子写文件，并在 Unix 上强制 0600（防止 umask 022 退化成 0644）。
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(data)?;
-        f.flush()?;
-        f.sync_all()?;
-    }
-    #[cfg(windows)]
-    {
-        let _ = std::fs::remove_file(path);
-    }
-    std::fs::rename(&tmp, path)?;
+    // 统一走 wp-core 的进程内互斥 + 唯一临时文件 + Windows 重试替换，
+    // 修复并发传输时多个任务同时刷新 Cookie 导致的落盘竞态。
+    wp_core::paths::atomic_write(path, data)?;
     restrict_permissions(path);
     Ok(())
 }
@@ -739,6 +744,29 @@ mod tests {
         no_expiry.expires_at = 0;
         no_expiry.saved_at = now - 8 * 24 * 3600;
         assert!(!no_expiry.is_valid());
+    }
+
+    #[test]
+    fn ensure_valid_defers_expiry_check_to_server() {
+        let dir = tmp_dir("ensure-valid-gate");
+        let mut jar = CookieJar::new();
+        jar.set("__kps", "k");
+        jar.set("__uid", "u");
+        jar.set("__puus", "p");
+        let now = now_ts();
+        let expired = Session {
+            jar,
+            source: "qrcode".into(),
+            saved_at: now - 7200,
+            expires_at: now - 3600,
+            file_mtime: None,
+        };
+        save_session(&dir, &expired).unwrap();
+        let api = Api::new(dir.clone()).unwrap();
+        assert!(api.locally_expired());
+        // 本地过期不再硬拦截，交给服务端 401/403 判定，保证滚动刷新兜底可达。
+        api.ensure_valid().expect("字段齐全时不应本地直接判死");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -218,8 +218,10 @@ pub fn plan_upload(scan: &LocalDirScan, remote_root: &str) -> TransferPlan {
 /// * `dst_root`：目标盘上的**父目录**（如 `/备份`）；目标根为
 ///   `dst_root/root_name`，与 GUI 目录浏览位置语义一致。
 ///
-/// 对每个文件的相对父目录 `list` 一次目标目录（同一目录只列一次，错误容忍为空），
-/// 同名且同大小 ⇒ `skip = true`，原因见 [`SKIP_REASON_REMOTE`]。
+/// 对每个文件的相对父目录 `list` 一次目标目录（同一目录只列一次）。
+/// 目标目录不存在（`NotFound`）按空目录处理；认证/网络等服务端错误直接上抛，
+/// 不能当成空目录——否则目标账号 Cookie 失效时会被静默忽略，任务照常入队后
+/// 在传输阶段才失败。同名且同大小 ⇒ `skip = true`，原因见 [`SKIP_REASON_REMOTE`]。
 /// `dirs_to_ensure` 为目标端目录树（根 + 全部子目录，含空目录）。
 pub async fn plan_cross_copy(
     dst: &Arc<dyn Drive>,
@@ -231,7 +233,8 @@ pub async fn plan_cross_copy(
     let root_name = base_name(&src_root);
     let target_root = join_path(dst_root, &root_name);
 
-    // 每个目标目录只 list 一次；不存在/出错按空目录处理（首次拷贝时目录通常还没建）。
+    // 每个目标目录只 list 一次；只有「不存在」按空目录处理（首次拷贝时目录通常还没建）。
+    // Auth / 网络 / 服务端错误必须上抛：目标 Cookie 失效不能被当成空目录吞掉。
     let mut listings: HashMap<String, Vec<RemoteEntry>> = HashMap::new();
     let mut files = Vec::with_capacity(scan.files.len());
     let mut total_bytes = 0u64;
@@ -239,7 +242,11 @@ pub async fn plan_cross_copy(
     for (rel, size) in &scan.files {
         let dst_dir = remote_dir_for(&target_root, rel);
         if !listings.contains_key(&dst_dir) {
-            let entries = dst.list(&dst_dir).await.unwrap_or_default();
+            let entries = match dst.list(&dst_dir).await {
+                Ok(entries) => entries,
+                Err(wp_core::Error::NotFound(_)) => Vec::new(),
+                Err(e) => return Err(e),
+            };
             listings.insert(dst_dir.clone(), entries);
         }
         let name = rel_name(rel);
@@ -631,6 +638,24 @@ mod tests {
                 "/备份/空 目录/子空目录/更深".to_string(),
             ]
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 跨盘规划：目标端认证/登录失效不能被当成「空目录」吞掉，必须上抛，
+    /// 否则任务照常入队、在下载/上传阶段才失败。
+    #[tokio::test]
+    async fn cross_copy_propagates_target_auth_error() {
+        let base = temp_base("cross-auth");
+        let dst = fake_drive(&base);
+        dst.logout().await.unwrap();
+        let scan = DirScan {
+            dirs: Vec::new(),
+            files: vec![("a.txt".into(), 1)],
+        };
+        let err = plan_cross_copy(&dst, &scan, "/源/a.txt", "/备份")
+            .await
+            .expect_err("目标端未登录必须报错");
+        assert!(err.is_auth(), "应保留 Auth 错误：{err}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

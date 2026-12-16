@@ -880,6 +880,71 @@ impl Inner {
         wp_core::log_info!("传输", "已恢复 {} 个任务（运行中任务转为暂停）", count);
     }
 
+    /// 把台账里按「实例 id」记录的任务重新绑定到当前网盘实例。
+    ///
+    /// GUI 启动（`load` 之后）或 `rebuild_drives()`（新增/移除账号、保存设置）后调用。
+    /// 旧任务持有的是入队时的 `Arc<dyn Drive>`；不重绑会导致：
+    /// * 重启恢复的任务没有 `src/dst`，继续/重试恒报「缺少网盘实例」；
+    /// * 重建实例后旧任务仍用旧会话，用户重新登录也无法让任务恢复。
+    ///
+    /// 仅处理非 Running 状态的任务（Running 任务的当前执行上下文已经克隆了驱动，
+    /// 等其结束/重试时再绑定即可）。恢复时原本 `Queued` 且这次才首次绑上驱动的任务
+    /// 会自动重新调度；`Paused`/`Failed` 保持原状态，由用户决定继续或重试。
+    pub(crate) fn rebind_drives(self: &Arc<Self>, drives: &[(String, Arc<dyn Drive>)]) {
+        let lookup = |id: &str| -> Option<Arc<dyn Drive>> {
+            drives
+                .iter()
+                .find(|(did, _)| did == id)
+                .map(|(_, d)| d.clone())
+        };
+        let mut schedule_ids: Vec<String> = Vec::new();
+        let mut changed = false;
+        {
+            let mut data = lock(&self.data);
+            for e in data.iter_mut() {
+                if e.task.state == TaskState::Running {
+                    continue;
+                }
+                let kind = e.task.kind;
+                let mut was_unbound = false;
+                if matches!(kind, TaskKind::Download | TaskKind::CrossCopy) {
+                    if let Some(d) = lookup(&e.task.src_drive) {
+                        if e.src.is_none() {
+                            was_unbound = true;
+                        }
+                        e.src = Some(d);
+                        changed = true;
+                    }
+                }
+                if matches!(kind, TaskKind::Upload | TaskKind::CrossCopy) {
+                    if let Some(d) = lookup(&e.task.dst_drive) {
+                        if e.dst.is_none() {
+                            was_unbound = true;
+                        }
+                        e.dst = Some(d);
+                        changed = true;
+                    }
+                }
+                if was_unbound && e.task.state == TaskState::Queued && can_run(e) {
+                    schedule_ids.push(e.task.id.clone());
+                }
+            }
+        }
+        if changed {
+            self.mark_dirty();
+            self.save();
+            wp_core::log_info!(
+                "传输",
+                "已按当前网盘实例重新绑定任务驱动（{} 个待恢复排队）",
+                schedule_ids.len()
+            );
+        }
+        for id in schedule_ids {
+            wp_core::log_info!("传输", "恢复排队任务 {}（网盘实例已重新绑定）", id);
+            self.schedule(&id);
+        }
+    }
+
     // ───────────── 进度 / 状态（执行期） ─────────────
 
     fn is_current(&self, id: &str, generation: u64) -> bool {

@@ -414,6 +414,11 @@ async fn upload_part(
         let auth_key = match auth_result {
             Ok(k) => k,
             Err(e) => {
+                // Cookie/登录失效重试没有意义：直接上抛 Auth，让任务以
+                // 「需要重新登录」结束，避免同一失效 Cookie 反复请求。
+                if e.is_auth() {
+                    return Err(e);
+                }
                 last_err = Some(e);
                 if attempt < PART_RETRIES {
                     let wait = (1u64 << (attempt + 1)).min(10);

@@ -89,6 +89,16 @@ fn host_of(url: &str) -> &str {
         .unwrap_or("")
 }
 
+/// CDN 下载 403 里与 Cookie 失效/缺失相关的错误（如 `31045 user not exists`）。
+///
+/// `wp_net::http_status_error` 只在响应体含「登录/login/auth」时才归类为 Auth；
+/// 百度 CDN 的 `31045 user not exists` 不含这些词，会被误判成可重试的服务端错误，
+/// 引擎就会带着同一份失效 Cookie 反复重试。这里补上归类，直接提示重新登录。
+fn is_download_cookie_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("31045") || lower.contains("user not exists")
+}
+
 /// 取直链（仅链接，不下载）。
 pub(crate) async fn direct_link(d: &BaiduDrive, path: &str) -> Result<DirectLink> {
     let full = norm_path(path);
@@ -170,7 +180,15 @@ pub(crate) async fn download(
     // CDN 拒绝无 Range / 开区间 / >约 5MB 跨度的 Range；按 4MiB 分块请求。
     req.max_range_span = MAX_RANGE_SPAN;
 
-    let bytes = wp_net::download(&d.http.download, req, progress).await?;
+    let bytes = match wp_net::download(&d.http.download, req, progress).await {
+        Ok(n) => n,
+        Err(e) if is_download_cookie_error(&e.to_string()) => {
+            return Err(Error::auth(format!(
+                "百度下载 Cookie 缺失或已失效（{e}）；请重新登录百度网盘后再试"
+            )));
+        }
+        Err(e) => return Err(e),
+    };
     wp_core::log_info!(
         "百度",
         "下载完成：{remote} → {}（{bytes}B）",
@@ -213,5 +231,16 @@ mod tests {
         assert_eq!(norm_path("/"), "/");
         // 该函数本身会联网，这里只验证路径归一化行为与 base_name。
         assert_eq!(base_name("/a/b.txt"), "b.txt");
+    }
+
+    #[test]
+    fn cdn_cookie_error_is_recognized() {
+        assert!(is_download_cookie_error(
+            "服务端错误(403)：HTTP 403：{\"error_code\":31045,\"error_msg\":\"user not exists\"}"
+        ));
+        assert!(is_download_cookie_error("HTTP 403 user not exists"));
+        assert!(!is_download_cookie_error(
+            "服务端错误(403)：HTTP 403：{\"error_code\":31326,\"error_msg\":\"user is not authorized\"}"
+        ));
     }
 }

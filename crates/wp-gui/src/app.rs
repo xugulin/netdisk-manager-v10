@@ -945,6 +945,9 @@ impl App {
             transfer_stats: TransferStats::default(),
             pending_dir_action: None,
         };
+        // 启动恢复的任务只有实例 id，没有驱动对象；先绑定到当前实例，
+        // 否则继续/重试会报「缺少网盘实例」，首次绑定的 Queued 任务会自动调度。
+        app.rebind_transfer_drives();
         app.refresh_all_accounts();
         if let Some(slot) = app.drives.get(app.active) {
             let id = slot.id().to_string();
@@ -4433,6 +4436,19 @@ impl App {
             let id = slot.id().to_string();
             self.load_dir_for(&id, "/");
         }
+        // 重建槽位会换掉所有网盘实例（新会话对象）；已有传输任务必须重新绑定，
+        // 否则用户重新登录后旧任务仍用旧实例的过期会话，重试继续失败。
+        self.rebind_transfer_drives();
+    }
+
+    /// 把传输台账里的任务按实例 id 绑定到当前槽位的网盘实例。
+    fn rebind_transfer_drives(&mut self) {
+        let list: Vec<(String, Arc<dyn Drive>)> = self
+            .drives
+            .iter()
+            .filter_map(|s| s.drive.as_ref().map(|d| (s.id().to_string(), d.clone())))
+            .collect();
+        self.transfer.rebind_drives(&list);
     }
 
     // ───────────── 登录异步封装（对话框调用） ─────────────

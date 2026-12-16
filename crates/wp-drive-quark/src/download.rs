@@ -116,7 +116,10 @@ impl QuarkDrive {
             }
         }
         // 直链本身不强制 __puus，但下载会；顺手补一次（失败不阻塞取链接）。
-        let _ = self.api.refresh_puus(false).await;
+        // 本地有效期已过时不直接判死：先强制刷新一次 __puus 再继续，
+        // 真正失效会由服务端 401/403 返回 Auth 错误。
+        let force = self.api.locally_expired();
+        let _ = self.api.refresh_puus(force).await;
         match self.fetch_download_info(&entry.id).await {
             Ok(info) => {
                 let mut link = self.direct_link_from_info(entry, &info)?;
@@ -172,7 +175,8 @@ impl QuarkDrive {
         if entry.is_dir {
             return Err(Error::other(format!("不能下载目录：{remote}")));
         }
-        let _ = self.api.refresh_puus(false).await;
+        let force = self.api.locally_expired();
+        let _ = self.api.refresh_puus(force).await;
         let info = match self.fetch_download_info(&entry.id).await {
             Ok(info) => info,
             Err(e) if play::is_download_limit_error(&e) => {
@@ -237,7 +241,7 @@ impl QuarkDrive {
                         "下载被 CDN 回调拒绝，强制刷新 __puus 后重试一次：{}",
                         wp_core::error::err_line(&e)
                     );
-                    let _ = self.api.refresh_puus(true).await;
+                    let refreshed = self.api.refresh_puus(true).await;
                     let headers = self.download_headers();
                     let req = build_request(&url, &headers);
                     match download(&self.download_http, req, forward_progress(progress.clone()))
@@ -247,11 +251,18 @@ impl QuarkDrive {
                             self.warn_size_mismatch(&dest, size, n);
                             Ok(n)
                         }
-                        Err(e2) if is_cdn_denied(&e2.to_string()) => Err(Error::auth(format!(
-                            "下载被 CDN 拒绝（403 RequestDeniedByCallback / auth miss）：\
-                             Cookie 缺少或已失效的 __puus，刷新后仍失败：{}",
-                            wp_core::error::err_line(&e2)
-                        ))),
+                        Err(e2) if is_cdn_denied(&e2.to_string()) => {
+                            let reason = if refreshed {
+                                "刷新 __puus 成功但重试仍被 CDN 拒绝，Cookie 可能已整体失效"
+                            } else {
+                                "刷新 __puus 请求失败（网络/接口/认证），未能刷新 Cookie"
+                            };
+                            Err(Error::auth(format!(
+                                "下载被 CDN 拒绝（403 RequestDeniedByCallback / auth miss）：\
+                                 {reason}；原始错误：{}",
+                                wp_core::error::err_line(&e2)
+                            )))
+                        }
                         Err(e2) => Err(e2),
                     }
                 }
