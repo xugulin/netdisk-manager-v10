@@ -9,7 +9,7 @@ use crate::session::{self, Session};
 use crate::{
     AUTH_BASE, DESKTOP_SEC_CH_UA, DESKTOP_SEC_CH_UA_MOBILE, DESKTOP_SEC_CH_UA_PLATFORM, DESKTOP_UA,
     API_CLIENT_VERSION, PAN_BASE, WEB_CAPTCHA_SALTS, WEB_CLIENT_ID, WEB_CLIENT_VERSION,
-    WEB_PACKAGE_NAME, WEB_UA,
+    WEB_PACKAGE_NAME, WEB_UA, SEARCH_BASE,
 };
 use md5::{Digest, Md5};
 use reqwest::{Client, Method};
@@ -339,6 +339,70 @@ impl Api {
         }
         serde_json::from_str::<Value>(&text)
             .map_err(|e| Error::other(format!("迅雷用户资料不是合法 JSON：{e}")))
+    }
+
+    /// 全局搜索：`GET /xlppc.searcher.api/drive_file_search`。
+    ///
+    /// `keyword` 为空串可配合 `category` 做分类浏览；返回原始响应
+    /// （`Files` / `NextPageToken` / `TotalCount`）。
+    pub async fn search(
+        &self,
+        keyword: &str,
+        category: Option<&str>,
+        limit: usize,
+        page_token: &str,
+    ) -> Result<Value> {
+        let mut access = self.ensure_access().await?;
+        for attempt in 0..2 {
+            let s = self.snapshot();
+            let mut query: Vec<(&str, String)> = vec![
+                ("keyword", keyword.to_string()),
+                ("limit", limit.to_string()),
+            ];
+            if let Some(c) = category.filter(|c| !c.trim().is_empty()) {
+                query.push(("category", c.to_string()));
+            }
+            if !page_token.trim().is_empty() {
+                query.push(("page_token", page_token.to_string()));
+            }
+            let resp = self
+                .http
+                .get(format!("{SEARCH_BASE}/xlppc.searcher.api/drive_file_search"))
+                .query(&query)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .header(reqwest::header::USER_AGENT, WEB_UA)
+                .header("Origin", "https://pan.xunlei.com")
+                .header("Referer", "https://pan.xunlei.com/")
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("X-Device-Id", &s.device_id)
+                .header("X-Client-Id", WEB_CLIENT_ID)
+                .header("X-Client-Version", API_CLIENT_VERSION)
+                .send()
+                .await
+                .map_err(|e| Error::network(format!("迅雷搜索请求失败：{e}")))?;
+            let status = resp.status();
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| Error::network(format!("读取迅雷搜索响应失败：{e}")))?;
+            if status.as_u16() == 401 && attempt == 0 {
+                access = self.refresh_access(Some(&access)).await?;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(Error::server(
+                    status.as_u16() as i64,
+                    format!(
+                        "迅雷搜索接口 HTTP {}：{}",
+                        status.as_u16(),
+                        snippet(&text, 200)
+                    ),
+                ));
+            }
+            return serde_json::from_str::<Value>(&text)
+                .map_err(|e| Error::other(format!("迅雷搜索响应不是合法 JSON：{e}")));
+        }
+        Err(Error::auth("迅雷搜索鉴权失败：access_token 已失效"))
     }
 
     async fn request(

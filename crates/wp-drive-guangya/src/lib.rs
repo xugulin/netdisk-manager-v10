@@ -334,18 +334,17 @@ impl Drive for GuangyaDrive {
                 browser: true,
             },
             mkdir: true,
-            // 源码与抓包都没有 rename/move/copy/search 接口。
-            rename: false,
-            move_copy: false,
-            search: false,
+            rename: true,
+            move_copy: true,
+            search: true,
             share: true,
             direct_link: true,
-            // 回收站：有列表和清空；源码没有单项恢复/彻底删除接口。
+            // 回收站：有列表、单项恢复、清空；没有单项彻底删除接口。
             recycle: true,
             upload: true,
             download: true,
             recycle_list: true,
-            recycle_restore: false,
+            recycle_restore: true,
             recycle_delete: false,
             recycle_clear: true,
             // 云添加：创建任务 + 任务列表；没有暂停/删除任务接口。
@@ -353,9 +352,9 @@ impl Drive for GuangyaDrive {
             cloud_tasks: true,
             // 上传/操作记录来自 get_user_action。
             upload_records: true,
-            // 分享没有解析/转存接口；也没有按分类列全盘文件的接口。
-            share_info: false,
-            share_save: false,
+            // 分享支持解析/转存；没有按分类列全盘文件的接口。
+            share_info: true,
+            share_save: true,
             categories: false,
         }
     }
@@ -410,28 +409,28 @@ impl Drive for GuangyaDrive {
         files::delete(self, paths).await
     }
 
-    async fn rename(&self, _path: &str, _new_name: &str) -> Result<wp_core::model::RemoteEntry> {
-        Err(Error::unsupported("光鸭云盘未提供重命名接口"))
+    async fn rename(&self, path: &str, new_name: &str) -> Result<wp_core::model::RemoteEntry> {
+        files::rename_entry(self, path, new_name).await
     }
 
     async fn move_entries(
         &self,
-        _paths: &[String],
-        _dest_dir: &str,
+        paths: &[String],
+        dest_dir: &str,
     ) -> Result<wp_core::model::OpReport> {
-        Err(Error::unsupported("光鸭云盘未提供移动接口"))
+        files::move_or_copy(self, paths, dest_dir, true).await
     }
 
     async fn copy_entries(
         &self,
-        _paths: &[String],
-        _dest_dir: &str,
+        paths: &[String],
+        dest_dir: &str,
     ) -> Result<wp_core::model::OpReport> {
-        Err(Error::unsupported("光鸭云盘未提供复制接口"))
+        files::move_or_copy(self, paths, dest_dir, false).await
     }
 
-    async fn search(&self, _keyword: &str, _dir: &str) -> Result<Vec<wp_core::model::RemoteEntry>> {
-        Err(Error::unsupported("光鸭云盘未提供搜索接口"))
+    async fn search(&self, keyword: &str, _dir: &str) -> Result<Vec<wp_core::model::RemoteEntry>> {
+        files::search_entries(self, keyword).await
     }
 
     async fn direct_link(&self, path: &str) -> Result<wp_core::model::DirectLink> {
@@ -478,6 +477,19 @@ impl Drive for GuangyaDrive {
         share::cancel_shares(self, ids).await
     }
 
+    async fn share_info(&self, url: &str, password: &str) -> Result<wp_core::model::ShareDetail> {
+        share::share_info(self, url, password).await
+    }
+
+    async fn save_shared(
+        &self,
+        url: &str,
+        password: &str,
+        dest_dir: &str,
+    ) -> Result<wp_core::model::OpReport> {
+        share::save_shared(self, url, password, dest_dir).await
+    }
+
     // 回收站在 recycle.rs，上传/操作记录在 records.rs，云添加在 cloud_add.rs。
     // 恢复/彻底删除/分享解析/转存/分类浏览没有服务端接口，沿用 trait 默认
     // 的 Unsupported 实现（caps 中也已标为 false）。
@@ -487,6 +499,10 @@ impl Drive for GuangyaDrive {
 
     async fn recycle_clear(&self) -> Result<wp_core::model::OpReport> {
         recycle::clear(self).await
+    }
+
+    async fn recycle_restore(&self, ids: &[String]) -> Result<wp_core::model::OpReport> {
+        recycle::restore(self, ids).await
     }
 
     async fn cloud_add(&self, url: &str, dest_dir: &str) -> Result<String> {
@@ -502,9 +518,11 @@ impl Drive for GuangyaDrive {
     }
 
     async fn write_probe(&self) -> Result<String> {
-        Err(Error::unsupported(
-            "光鸭云盘写权限探测未实现（避免在用户根目录留下探测文件）",
-        ))
+        let name = format!(".wp_probe_{}", wp_core::util::random_hex(8));
+        let path = format!("/{name}");
+        files::ensure_dir(self, &path).await?;
+        let _ = files::delete(self, &[path]).await;
+        Ok("光鸭云盘写入正常".to_string())
     }
 }
 
@@ -713,13 +731,13 @@ mod tests {
         let caps = drive.caps();
         assert!(caps.auth.qr && caps.auth.sms && caps.auth.token && !caps.auth.cookie);
         assert!(caps.upload && caps.download && caps.share && caps.direct_link);
-        assert!(!caps.rename && !caps.move_copy && !caps.search);
-        // 新能力：回收站列表/清空、云添加/任务、上传记录可用；
-        // 恢复/彻底删除/分享解析/转存/分类浏览无接口。
+        assert!(caps.rename && caps.move_copy && caps.search);
+        // 新能力：回收站列表/恢复/清空、云添加/任务、上传记录、分享解析/转存可用；
+        // 彻底删除/分类浏览无接口。
         assert!(caps.recycle && caps.recycle_list && caps.recycle_clear);
-        assert!(!caps.recycle_restore && !caps.recycle_delete);
+        assert!(caps.recycle_restore && !caps.recycle_delete);
         assert!(caps.cloud_add && caps.cloud_tasks && caps.upload_records);
-        assert!(!caps.share_info && !caps.share_save && !caps.categories);
+        assert!(caps.share_info && caps.share_save && !caps.categories);
         // 未登录时 account() 必须是 Auth，且不能发起网络请求。
         let err = drive.account().await.unwrap_err();
         assert!(err.is_auth());

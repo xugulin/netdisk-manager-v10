@@ -6,6 +6,7 @@
 //! 业务码 159 = 目录已存在，创建目录时传入白名单并复用返回的 `fileId`。
 
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 use wp_core::model::{OpReport, RemoteEntry};
 use wp_core::util::{join_path, norm_path, parent_path};
 use wp_core::{Error, Result};
@@ -86,6 +87,170 @@ pub(crate) async fn delete(drive: &GuangyaDrive, paths: &[String]) -> Result<OpR
         report.success();
     }
     Ok(report)
+}
+
+/// 重命名：`POST /userres/v1/file/rename`，body `fileId` + `newName`。
+pub(crate) async fn rename_entry(
+    drive: &GuangyaDrive,
+    path: &str,
+    new_name: &str,
+) -> Result<RemoteEntry> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() || new_name.contains('/') {
+        return Err(Error::other("名称不能为空或包含 /"));
+    }
+    let old = resolve_entry(drive, path).await?;
+    if old.id.is_empty() || old.path == "/" {
+        return Err(Error::other("根目录不能重命名"));
+    }
+    let body = json!({
+        "fileId": old.id,
+        "newName": new_name,
+        "clientId": CLIENT_ID,
+    });
+    let value = drive
+        .api_post("/userres/v1/file/rename", body, &[])
+        .await?;
+    wait_task_if_any(drive, &value).await?;
+    let parent = parent_path(&old.path);
+    let mut out = old;
+    out.name = new_name.to_string();
+    out.path = join_path(&parent, new_name);
+    Ok(out)
+}
+
+/// 移动/复制公共实现：`file/move_file` / `file/copy_file`。
+pub(crate) async fn move_or_copy(
+    drive: &GuangyaDrive,
+    paths: &[String],
+    dest_dir: &str,
+    is_move: bool,
+) -> Result<OpReport> {
+    let mut report = OpReport::default();
+    if paths.is_empty() {
+        return Ok(report);
+    }
+    let dest = resolve_dir(drive, dest_dir).await?;
+    let mut ids = Vec::new();
+    for path in paths {
+        match resolve_entry(drive, path).await {
+            Ok(e) if e.id.is_empty() || e.path == "/" => {
+                report.fail(format!("{path}：根目录不能移动/复制"));
+            }
+            Ok(e) => {
+                if is_move && e.path == dest.path {
+                    report.fail(format!("{path}：文件已在目标目录"));
+                } else {
+                    ids.push(e.id);
+                }
+            }
+            Err(e) => report.fail(format!("{path}：{e}")),
+        }
+    }
+    if ids.is_empty() {
+        return Ok(report);
+    }
+    let path = if is_move {
+        "/userres/v1/file/move_file"
+    } else {
+        "/userres/v1/file/copy_file"
+    };
+    let value = drive
+        .api_post(path, json!({"fileIds": ids, "parentId": dest.id}), &[])
+        .await?;
+    wait_task_if_any(drive, &value).await?;
+    for _ in 0..ids.len() {
+        report.success();
+    }
+    Ok(report)
+}
+
+/// 搜索（只支持从根目录搜索；用 `page` 翻页）。
+pub(crate) async fn search_entries(drive: &GuangyaDrive, keyword: &str) -> Result<Vec<RemoteEntry>> {
+    let keyword = keyword.trim();
+    if keyword.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut page = 0u32;
+    loop {
+        let value = drive
+            .api_post(
+                "/userres/v1/file/search_files",
+                json!({"name": keyword, "page": page, "pageSize": 100}),
+                &[],
+            )
+            .await?;
+        let data = data_or_self(&value);
+        let mut entries = entries_from_data(data, "/");
+        if entries.is_empty() {
+            // 有些响应直接是数组。
+            if let Some(arr) = value.get("data").and_then(Value::as_array) {
+                entries = arr
+                    .iter()
+                    .filter_map(|v| entry_from_value(v, "/"))
+                    .collect();
+            }
+        }
+        let count = entries.len();
+        out.extend(entries);
+        let has_more = data.get("hasMore").and_then(Value::as_bool);
+        if count == 0 || has_more == Some(false) || (has_more.is_none() && count < 100) {
+            break;
+        }
+        page += 1;
+        if page > 100 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// 若响应带 taskId，则轮询 `get_info_by_task_id`（兼容 147=进行中）。
+pub(crate) async fn wait_task_if_any(drive: &GuangyaDrive, value: &Value) -> Result<()> {
+    let data = data_or_self(value);
+    let task_id = first_str(data, &["taskId", "task_id"]).unwrap_or_default();
+    if task_id.is_empty() {
+        return Ok(());
+    }
+    let started = Instant::now();
+    loop {
+        let v = drive
+            .api_post(
+                "/userres/v1/get_task_status",
+                json!({"taskId": task_id}),
+                &[],
+            )
+            .await?;
+        let data = data_or_self(&v);
+        let status = data.get("status").and_then(as_i64).unwrap_or(0);
+        let detail_code = data
+            .get("detail")
+            .and_then(|d| d.get("code"))
+            .and_then(as_i64)
+            .unwrap_or(0);
+        if status == 2 && detail_code == 0 {
+            return Ok(());
+        }
+        if status == 3 || (status == 2 && detail_code != 0) {
+            let msg = data
+                .get("detail")
+                .and_then(|d| d.get("msg"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            return Err(Error::server(
+                detail_code,
+                format!("光鸭任务 {task_id} 失败：{msg}"),
+            ));
+        }
+        if started.elapsed() >= Duration::from_secs(90) {
+            return Err(Error::server(
+                0,
+                format!("光鸭任务 {task_id} 等待超时（90s）"),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
 }
 
 /// 列某个 `parentId` 下所有页；`parent_path` 用于拼统一逻辑路径。

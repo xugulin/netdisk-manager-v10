@@ -76,6 +76,31 @@ pub(crate) async fn clear(drive: &GuangyaDrive) -> Result<OpReport> {
     Ok(report)
 }
 
+/// 从回收站恢复：`POST /userres/v1/file/recycle_file`，body `{"fileIds": [...]}`。
+pub(crate) async fn restore(drive: &GuangyaDrive, ids: &[String]) -> Result<OpReport> {
+    let mut report = OpReport::default();
+    let clean: Vec<String> = ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean.is_empty() {
+        return Ok(report);
+    }
+    let value = drive
+        .api_post(
+            "/userres/v1/file/recycle_file",
+            json!({"fileIds": clean}),
+            &[],
+        )
+        .await?;
+    crate::files::wait_task_if_any(drive, &value).await?;
+    for _ in 0..clean.len() {
+        report.success();
+    }
+    Ok(report)
+}
+
 async fn wait_clear_task(drive: &GuangyaDrive, task_id: &str) -> Result<()> {
     let started = Instant::now();
     loop {

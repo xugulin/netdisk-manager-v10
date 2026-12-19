@@ -15,10 +15,15 @@
 //! 移动/复制、删除（回收站）、上传（gcid + S3 兼容分片）、下载/直链。
 
 mod api;
+mod cloud;
 mod download;
 mod files;
+mod recycle;
 mod s3;
+mod search;
 mod session;
+mod share;
+mod thumb;
 mod upload;
 
 use api::{field_str, value_i64, Api};
@@ -26,16 +31,18 @@ use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wp_core::model::{
-    AccountInfo, AuthCaps, DirectLink, DownloadOptions, DriveKind, OpReport, ProgressFn, Quota,
-    RemoteEntry, UploadOptions,
+    AccountInfo, AuthCaps, CloudTask, DirectLink, DownloadOptions, DriveKind, OpReport, ProgressFn,
+    Quota, RecycleEntry, RemoteEntry, ShareDetail, ShareInfo, UploadOptions,
 };
 use wp_core::{Error, Result};
-use wp_drive::{Drive, DriveCaps, DriveInit};
+use wp_drive::{Drive, DriveCaps, DriveInit, ShareOptions};
 
 // ───────────── 协议常量 ─────────────
 
 pub(crate) const PAN_BASE: &str = "https://api-pan.xunlei.com";
 pub(crate) const AUTH_BASE: &str = "https://xluser-ssl.xunlei.com";
+/// 网页/客户端全局搜索服务（不挂在 api-pan 域名下）。
+pub(crate) const SEARCH_BASE: &str = "https://api-shoulei-ssl.xunlei.com";
 
 /// pan.xunlei.com 网页版 OAuth client（无 secret）。
 pub(crate) const WEB_CLIENT_ID: &str = "Xqp0kJBXWhwaTpB6";
@@ -244,6 +251,18 @@ impl Drive for XunleiDrive {
                 ..Default::default()
             },
             direct_link: true,
+            search: true,
+            share: true,
+            share_info: true,
+            share_save: true,
+            recycle: true,
+            recycle_list: true,
+            recycle_restore: true,
+            recycle_delete: true,
+            recycle_clear: true,
+            cloud_add: true,
+            cloud_tasks: true,
+            categories: true,
             ..DriveCaps::default()
         }
     }
@@ -300,8 +319,8 @@ impl Drive for XunleiDrive {
         files::move_or_copy(self, paths, dest_dir, false).await
     }
 
-    async fn search(&self, _keyword: &str, _dir: &str) -> Result<Vec<RemoteEntry>> {
-        Err(Error::unsupported("迅雷云盘暂不支持搜索"))
+    async fn search(&self, keyword: &str, dir: &str) -> Result<Vec<RemoteEntry>> {
+        search::search(self, keyword, dir).await
     }
 
     async fn direct_link(&self, path: &str) -> Result<DirectLink> {
@@ -336,6 +355,67 @@ impl Drive for XunleiDrive {
         let path = format!("/{name}");
         let _ = files::delete(self, &[path]).await;
         Ok("迅雷云盘写入正常".to_string())
+    }
+
+    async fn create_share(
+        &self,
+        paths: &[String],
+        opts: &ShareOptions,
+    ) -> Result<ShareInfo> {
+        share::create_share(self, paths, opts).await
+    }
+
+    async fn list_shares(&self) -> Result<Vec<ShareInfo>> {
+        share::list_shares(self).await
+    }
+
+    async fn cancel_shares(&self, ids: &[String]) -> Result<OpReport> {
+        share::cancel_shares(self, ids).await
+    }
+
+    async fn share_info(&self, url: &str, password: &str) -> Result<ShareDetail> {
+        share::share_info(self, url, password).await
+    }
+
+    async fn save_shared(
+        &self,
+        url: &str,
+        password: &str,
+        dest_dir: &str,
+    ) -> Result<OpReport> {
+        share::save_shared(self, url, password, dest_dir).await
+    }
+
+    async fn recycle_list(&self) -> Result<Vec<RecycleEntry>> {
+        recycle::list(self).await
+    }
+
+    async fn recycle_restore(&self, ids: &[String]) -> Result<OpReport> {
+        recycle::restore(self, ids).await
+    }
+
+    async fn recycle_delete(&self, ids: &[String]) -> Result<OpReport> {
+        recycle::delete(self, ids).await
+    }
+
+    async fn recycle_clear(&self) -> Result<OpReport> {
+        recycle::clear(self).await
+    }
+
+    async fn cloud_add(&self, url: &str, dest_dir: &str) -> Result<String> {
+        cloud::add(self, url, dest_dir).await
+    }
+
+    async fn cloud_tasks(&self) -> Result<Vec<CloudTask>> {
+        cloud::tasks(self).await
+    }
+
+    async fn fetch_thumbnail(&self, entry: &RemoteEntry) -> Result<Vec<u8>> {
+        thumb::fetch(self, entry).await
+    }
+
+    async fn category_list(&self, category: &str) -> Result<Vec<RemoteEntry>> {
+        search::category_list(self, category).await
     }
 }
 

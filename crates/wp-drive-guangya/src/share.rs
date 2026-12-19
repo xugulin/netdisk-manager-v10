@@ -7,12 +7,13 @@
 //! * `trafficLimit` 是字符串字节数（默认 "0"）。
 
 use serde_json::{json, Value};
-use wp_core::model::{OpReport, ShareInfo};
+use wp_core::model::{OpReport, RemoteEntry, ShareDetail, ShareInfo};
 use wp_core::util::{base_name, now_ts};
 use wp_core::{Error, Result};
 use wp_drive::ShareOptions;
 
-use crate::{as_i64, data_or_self, files, GuangyaDrive};
+use crate::files::{self, first_str};
+use crate::{as_i64, data_or_self, GuangyaDrive};
 
 /// 创建分享。
 pub(crate) async fn create_share(
@@ -89,6 +90,187 @@ pub(crate) async fn cancel_shares(drive: &GuangyaDrive, ids: &[String]) -> Resul
         .await?;
     let mut report = OpReport::default();
     for _ in 0..clean.len() {
+        report.success();
+    }
+    Ok(report)
+}
+
+/// 从分享链接提取 shareId / 提取码。链接形如 `https://www.guangyapan.com/s/<id>`。
+pub(crate) fn parse_share_link(url: &str, password: &str) -> (String, String) {
+    let raw = url.trim();
+    let mut id = raw.to_string();
+    if let Some(pos) = raw.find("/s/") {
+        id = raw[pos + 3..]
+            .split(['?', '#', '/'])
+            .next()
+            .unwrap_or("")
+            .to_string();
+    } else if raw.starts_with("http://") || raw.starts_with("https://") {
+        id = raw
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .to_string();
+    }
+    let mut pwd = password.trim().to_string();
+    if pwd.is_empty() {
+        for key in ["pwd=", "code=", "password="] {
+            if let Some(pos) = raw.find(key) {
+                pwd = raw[pos + key.len()..]
+                    .split(['&', '#'])
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                break;
+            }
+        }
+    }
+    (id, pwd)
+}
+
+async fn share_access_token(
+    drive: &GuangyaDrive,
+    share_id: &str,
+    password: &str,
+) -> Result<String> {
+    let value = drive
+        .api_post(
+            "/userres/v1/get_share_access_token",
+            json!({"shareId": share_id, "code": password}),
+            &[],
+        )
+        .await
+        .map_err(|e| {
+            let text = e.to_string();
+            if text.contains("209") || text.contains("提取码") || text.contains("passcode") {
+                Error::auth("光鸭分享提取码错误")
+            } else {
+                e
+            }
+        })?;
+    let data = data_or_self(&value);
+    first_str(data, &["accessToken", "access_token"])
+        .or_else(|| first_str(&value, &["accessToken", "access_token"]))
+        .ok_or_else(|| Error::other("光鸭分享访问令牌缺失"))
+}
+
+async fn share_title(drive: &GuangyaDrive, share_id: &str) -> String {
+    drive
+        .api_post(
+            "/userres/v1/get_share_summary",
+            json!({"shareId": share_id}),
+            &[],
+        )
+        .await
+        .ok()
+        .and_then(|v| {
+            let d = data_or_self(&v).clone();
+            first_str(&d, &["title", "shareName", "name"])
+        })
+        .unwrap_or_default()
+}
+
+async fn share_files(
+    drive: &GuangyaDrive,
+    share_id: &str,
+    password: &str,
+) -> Result<(String, Vec<RemoteEntry>)> {
+    let token = share_access_token(drive, share_id, password).await?;
+    let mut out = Vec::new();
+    let mut page = 0u32;
+    for _ in 0..100 {
+        let value = drive
+            .api_post(
+                "/userres/v1/get_share_page_files_list",
+                json!({
+                    "parentId": "",
+                    "page": page,
+                    "pageSize": 100,
+                    "orderBy": 0,
+                    "sortType": 0,
+                    "accessToken": token,
+                }),
+                &[],
+            )
+            .await?;
+        let data = data_or_self(&value);
+        let entries = files::entries_from_data(data, "/");
+        let count = entries.len();
+        out.extend(entries);
+        let has_more = data.get("hasMore").and_then(Value::as_bool);
+        if count == 0 || has_more == Some(false) || (has_more.is_none() && count < 100) {
+            break;
+        }
+        page += 1;
+    }
+    Ok((token, out))
+}
+
+/// 解析分享链接（转存前预览）。
+pub(crate) async fn share_info(
+    drive: &GuangyaDrive,
+    url: &str,
+    password: &str,
+) -> Result<ShareDetail> {
+    let (share_id, pwd) = parse_share_link(url, password);
+    if share_id.is_empty() {
+        return Err(Error::other("无法识别光鸭分享链接/分享 id"));
+    }
+    let title = share_title(drive, &share_id).await;
+    let (_, files) = share_files(drive, &share_id, &pwd).await?;
+    Ok(ShareDetail {
+        title,
+        url: if url.contains("guangyapan.com") {
+            url.to_string()
+        } else {
+            format!("https://www.guangyapan.com/s/{share_id}")
+        },
+        password: pwd,
+        files,
+        expire_at: None,
+        note: format!("光鸭分享 {share_id}"),
+    })
+}
+
+/// 转存分享：`share_restore`，body 用分享访问令牌，Authorization 用账号令牌。
+pub(crate) async fn save_shared(
+    drive: &GuangyaDrive,
+    url: &str,
+    password: &str,
+    dest_dir: &str,
+) -> Result<OpReport> {
+    let (share_id, pwd) = parse_share_link(url, password);
+    if share_id.is_empty() {
+        return Err(Error::other("无法识别光鸭分享链接/分享 id"));
+    }
+    let dest = files::ensure_dir(drive, dest_dir).await?;
+    let (token, entries) = share_files(drive, &share_id, &pwd).await?;
+    let ids: Vec<String> = entries
+        .iter()
+        .map(|e| e.id.clone())
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    if ids.is_empty() {
+        return Err(Error::other("光鸭分享中没有可转存的文件"));
+    }
+    let value = drive
+        .api_post(
+            "/userres/v1/restore_share",
+            json!({
+                "accessToken": token,
+                "fileIds": ids,
+                "parentId": dest.id,
+            }),
+            &[],
+        )
+        .await?;
+    files::wait_task_if_any(drive, &value).await?;
+    let mut report = OpReport::default();
+    for _ in 0..ids.len() {
         report.success();
     }
     Ok(report)

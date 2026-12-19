@@ -507,10 +507,8 @@ impl Drive for QuarkDrive {
         self.move_paths(paths, dest_dir).await
     }
 
-    async fn copy_entries(&self, _paths: &[String], _dest_dir: &str) -> Result<OpReport> {
-        Err(Error::unsupported(
-            "夸克网盘没有复制接口；可通过分享转存，但转存自己的分享会被服务端拒绝（41017）",
-        ))
+    async fn copy_entries(&self, paths: &[String], dest_dir: &str) -> Result<OpReport> {
+        self.copy_paths(paths, dest_dir).await
     }
 
     async fn search(&self, keyword: &str, dir: &str) -> Result<Vec<RemoteEntry>> {

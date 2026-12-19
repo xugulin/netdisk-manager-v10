@@ -574,6 +574,68 @@ impl QuarkDrive {
         Ok(report)
     }
 
+    /// 同盘复制：`POST /file/copy`，`filelist` + `to_pdir_fid`。
+    /// 服务端异步执行时用返回的 `task_id` 轮询；成功后复制到目标目录。
+    pub(crate) async fn copy_paths(&self, paths: &[String], dest_dir: &str) -> Result<OpReport> {
+        self.api.ensure_valid()?;
+        let mut report = OpReport::default();
+        if paths.is_empty() {
+            return Ok(report);
+        }
+        let dest = self.resolve_retry(dest_dir, 2, 400).await?;
+        if !dest.is_dir {
+            return Err(Error::other(format!("目标不是目录：{dest_dir}")));
+        }
+        let mut fids = Vec::new();
+        for path in paths {
+            match self.resolve(path).await {
+                Ok(r) => {
+                    if r.fid == "0" || r.fid.is_empty() {
+                        report.fail(format!("{path}：不能复制根目录"));
+                    } else if r.fid == dest.id {
+                        report.fail(format!("{path}：不能复制到自身"));
+                    } else {
+                        fids.push(r.fid);
+                    }
+                }
+                Err(e) => report.fail(format!("{path}：{}", wp_core::error::err_line(&e))),
+            }
+        }
+        if fids.is_empty() {
+            return Ok(report);
+        }
+        let resp = self
+            .api
+            .post(
+                "file/copy",
+                json!({"filelist": &fids, "to_pdir_fid": &dest.id}),
+            )
+            .await?;
+        let data = data_of(&resp);
+        let task_id = as_str(data.get("task_id")).unwrap_or_default();
+        if task_id.is_empty() {
+            for _ in &fids {
+                report.success();
+            }
+        } else {
+            match self.api.wait_task(&task_id, "复制").await {
+                Ok(_) => {
+                    for _ in &fids {
+                        report.success();
+                    }
+                }
+                Err(e) => {
+                    let why = wp_core::error::err_line(&e);
+                    for fid in &fids {
+                        report.fail(format!("fid={fid}：{why}"));
+                    }
+                }
+            }
+        }
+        self.invalidate_cache();
+        Ok(report)
+    }
+
     pub(crate) async fn search_entries(
         &self,
         keyword: &str,
