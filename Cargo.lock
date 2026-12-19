@@ -5187,7 +5187,7 @@ dependencies = [
 
 [[package]]
 name = "wp-ai"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -5201,7 +5201,7 @@ dependencies = [
 
 [[package]]
 name = "wp-cli"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -5218,7 +5218,7 @@ dependencies = [
 
 [[package]]
 name = "wp-core"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "aho-corasick",
  "chrono",
@@ -5233,7 +5233,7 @@ dependencies = [
 
 [[package]]
 name = "wp-danmaku"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -5242,7 +5242,7 @@ dependencies = [
 
 [[package]]
 name = "wp-drive"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5259,7 +5259,7 @@ dependencies = [
 
 [[package]]
 name = "wp-drive-baidu"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5281,7 +5281,7 @@ dependencies = [
 
 [[package]]
 name = "wp-drive-guangya"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5303,7 +5303,7 @@ dependencies = [
 
 [[package]]
 name = "wp-drive-quark"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5325,7 +5325,7 @@ dependencies = [
 
 [[package]]
 name = "wp-drive-xunlei"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5347,7 +5347,7 @@ dependencies = [
 
 [[package]]
 name = "wp-gui"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "dirs",
@@ -5376,7 +5376,7 @@ dependencies = [
 
 [[package]]
 name = "wp-media"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -5385,7 +5385,7 @@ dependencies = [
 
 [[package]]
 name = "wp-media-mpv"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "eframe",
  "egui",
@@ -5400,7 +5400,7 @@ dependencies = [
 
 [[package]]
 name = "wp-net"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5422,7 +5422,7 @@ dependencies = [
 
 [[package]]
 name = "wp-stream"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -5436,7 +5436,7 @@ dependencies = [
 
 [[package]]
 name = "wp-subtitle"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -5445,7 +5445,7 @@ dependencies = [
 
 [[package]]
 name = "wp-transfer"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "async-trait",
  "chrono",

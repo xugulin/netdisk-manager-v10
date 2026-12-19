@@ -527,15 +527,15 @@ impl QuarkDrive {
         let mut fids = Vec::new();
         for path in paths {
             match self.resolve(path).await {
-                Ok(r) => {
-                    if r.fid == "0" || r.fid == dest.id {
+                Ok(r) => match source_guard(&r.fid, r.is_dir, &r.path, &dest.id, &dest_norm) {
+                    SourceGuard::Ok => fids.push(r.fid),
+                    SourceGuard::Root | SourceGuard::SelfTarget => {
                         report.fail(format!("{path}：不能移动根目录或到自身"));
-                    } else if r.is_dir && is_under(&r.path, &dest_norm) {
-                        report.fail(format!("{path}：不能移动到自己的子目录"));
-                    } else {
-                        fids.push(r.fid);
                     }
-                }
+                    SourceGuard::IntoOwnSubtree => {
+                        report.fail(format!("{path}：不能移动到自己的子目录"));
+                    }
+                },
                 Err(e) => report.fail(format!("{path}：{}", wp_core::error::err_line(&e))),
             }
         }
@@ -575,7 +575,8 @@ impl QuarkDrive {
     }
 
     /// 同盘复制：`POST /file/copy`，`filelist` + `to_pdir_fid`。
-    /// 服务端异步执行时用返回的 `task_id` 轮询；成功后复制到目标目录。
+    /// 服务端异步执行时用返回的 `task_id` 轮询（长超时，按体积/条目数放宽）；
+    /// 成功后复制到目标目录。复制到自身、根目录或自己的子目录会在发请求前拒绝。
     pub(crate) async fn copy_paths(&self, paths: &[String], dest_dir: &str) -> Result<OpReport> {
         self.api.ensure_valid()?;
         let mut report = OpReport::default();
@@ -586,18 +587,23 @@ impl QuarkDrive {
         if !dest.is_dir {
             return Err(Error::other(format!("目标不是目录：{dest_dir}")));
         }
+        let dest_norm = norm_path(dest_dir);
         let mut fids = Vec::new();
+        let mut total_bytes = 0u64;
         for path in paths {
             match self.resolve(path).await {
-                Ok(r) => {
-                    if r.fid == "0" || r.fid.is_empty() {
-                        report.fail(format!("{path}：不能复制根目录"));
-                    } else if r.fid == dest.id {
-                        report.fail(format!("{path}：不能复制到自身"));
-                    } else {
+                Ok(r) => match source_guard(&r.fid, r.is_dir, &r.path, &dest.id, &dest_norm) {
+                    SourceGuard::Ok => {
+                        let size = r.entry.as_ref().map(|e| e.size).unwrap_or(0);
+                        total_bytes = total_bytes.saturating_add(size);
                         fids.push(r.fid);
                     }
-                }
+                    SourceGuard::Root => report.fail(format!("{path}：不能复制根目录")),
+                    SourceGuard::SelfTarget => report.fail(format!("{path}：不能复制到自身")),
+                    SourceGuard::IntoOwnSubtree => {
+                        report.fail(format!("{path}：不能复制到自己的子目录"));
+                    }
+                },
                 Err(e) => report.fail(format!("{path}：{}", wp_core::error::err_line(&e))),
             }
         }
@@ -618,7 +624,10 @@ impl QuarkDrive {
                 report.success();
             }
         } else {
-            match self.api.wait_task(&task_id, "复制").await {
+            // 复制是服务端异步任务：大目录/多文件可能远超默认 60 秒，使用长超时；
+            // 超时文案会提示任务可能仍在后台执行，避免用户立即重试产生重复副本。
+            let timeout = copy_wait_timeout(total_bytes, fids.len());
+            match self.api.wait_task_timeout(&task_id, "复制", timeout).await {
                 Ok(_) => {
                     for _ in &fids {
                         report.success();
@@ -706,6 +715,67 @@ pub(crate) fn delete_body(fids: &[String]) -> Value {
         "filelist": fids,
         "exclude_fids": [],
     })
+}
+
+/// 复制/移动前对单个源条目的静态校验结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceGuard {
+    /// 可以加入请求的 `filelist`。
+    Ok,
+    /// 源是根目录（`fid` 为 `"0"` 或空）。
+    Root,
+    /// 目标目录就是源条目自身。
+    SelfTarget,
+    /// 源是目录，且目标目录位于它的子孙路径下。
+    IntoOwnSubtree,
+}
+
+/// 校验「把 `src` 复制/移动到 `dest`」是否安全。
+///
+/// * `dest_norm` 必须先用 `norm_path(dest_dir)` 规范化；
+/// * `src_path` 使用 `resolve` 返回的规范路径；
+/// * 子孙判断为 `is_under(src_path, dest_norm)`：目标位于源目录的子树中
+///   （例如把 `/a` 复制/移动到 `/a/b`）时，服务端可能递归复制自身或直接
+///   报错，因此提前拒绝，避免请求发出后才失败。
+fn source_guard(
+    src_fid: &str,
+    src_is_dir: bool,
+    src_path: &str,
+    dest_fid: &str,
+    dest_norm: &str,
+) -> SourceGuard {
+    if src_fid == "0" || src_fid.is_empty() {
+        return SourceGuard::Root;
+    }
+    if src_fid == dest_fid {
+        return SourceGuard::SelfTarget;
+    }
+    if src_is_dir && is_under(src_path, dest_norm) {
+        return SourceGuard::IntoOwnSubtree;
+    }
+    SourceGuard::Ok
+}
+
+/// 复制任务的基础等待超时（秒）。夸克复制是服务端异步任务，大目录/多文件
+/// 可能远超默认的 60 秒；等待过短会让用户误以为失败而重试，产生重复副本。
+const COPY_BASE_TIMEOUT_SECS: u64 = 600;
+/// 复制任务的等待超时上限（秒）。
+const COPY_MAX_TIMEOUT_SECS: u64 = 1800;
+/// 每多少字节源文件放宽 1 秒等待。
+const COPY_SECONDS_PER_BYTES: u64 = 100 * 1024 * 1024;
+/// 每多少个选中条目放宽 1 秒等待。
+const COPY_SECONDS_PER_ITEMS: u64 = 20;
+
+/// 根据源文件总体积与选中条目数计算复制任务的等待超时：
+/// 基础 600 秒，每 100MB 加 1 秒，每 20 个条目加 1 秒，上限 1800 秒。
+fn copy_wait_timeout(total_bytes: u64, item_count: usize) -> Duration {
+    let size_extra = total_bytes / COPY_SECONDS_PER_BYTES;
+    let count_extra = (item_count as u64).saturating_sub(1) / COPY_SECONDS_PER_ITEMS;
+    let secs = COPY_BASE_TIMEOUT_SECS
+        .saturating_add(size_extra)
+        .saturating_add(count_extra)
+        .min(COPY_MAX_TIMEOUT_SECS);
+    Duration::from_secs(secs)
 }
 
 #[cfg(test)]
@@ -807,5 +877,68 @@ mod tests {
         assert_eq!(map_entry(&blank, "/").unwrap().thumbnail, None);
         let missing = json!({"fid":"f11","file_name":"b.bin"});
         assert_eq!(map_entry(&missing, "/").unwrap().thumbnail, None);
+    }
+
+    #[test]
+    fn source_guard_rejects_root_self_and_own_subtree() {
+        // 根目录 fid（"0" 或空）不可作为复制/移动源。
+        assert_eq!(
+            source_guard("0", true, "/", "d1", "/目标"),
+            SourceGuard::Root
+        );
+        assert_eq!(
+            source_guard("", false, "/a.txt", "d1", "/目标"),
+            SourceGuard::Root
+        );
+        // 目标就是源自身。
+        assert_eq!(
+            source_guard("f1", true, "/目录", "f1", "/目标"),
+            SourceGuard::SelfTarget
+        );
+        // 目录复制/移动到自己的子孙目录（目标路径先 norm_path）。
+        assert_eq!(
+            source_guard("f1", true, "/目录", "d2", &norm_path("目录/子目录/")),
+            SourceGuard::IntoOwnSubtree
+        );
+        assert_eq!(
+            source_guard("f1", true, "/目录", "d2", &norm_path("/目录/./深层")),
+            SourceGuard::IntoOwnSubtree
+        );
+        // 子目录移到父目录、普通文件复制到任意目录都允许。
+        assert_eq!(
+            source_guard("f2", true, "/目录/子目录", "f3", &norm_path("/目录")),
+            SourceGuard::Ok
+        );
+        assert_eq!(
+            source_guard("f4", false, "/目录", "f5", &norm_path("/目录/子目录")),
+            SourceGuard::Ok
+        );
+        // 前缀相同但不是子孙（/目录2 不在 /目录 下）。
+        assert_eq!(
+            source_guard("f1", true, "/目录", "d2", &norm_path("/目录2")),
+            SourceGuard::Ok
+        );
+        // 复制到根目录允许。
+        assert_eq!(
+            source_guard("f1", true, "/目录", "0", &norm_path("/")),
+            SourceGuard::Ok
+        );
+    }
+
+    #[test]
+    fn copy_wait_timeout_scales_and_caps() {
+        assert_eq!(copy_wait_timeout(0, 0), Duration::from_secs(600));
+        assert_eq!(copy_wait_timeout(1024, 1), Duration::from_secs(600));
+        // 每 100MB 加 1 秒；每 20 个选中项加 1 秒。
+        assert_eq!(
+            copy_wait_timeout(100 * 1024 * 1024, 1),
+            Duration::from_secs(601)
+        );
+        assert_eq!(copy_wait_timeout(0, 21), Duration::from_secs(601));
+        // 上限 1800 秒，避免极端大任务无限等待。
+        assert_eq!(
+            copy_wait_timeout(1024 * 1024 * 1024 * 1024, 10_000),
+            Duration::from_secs(1800)
+        );
     }
 }

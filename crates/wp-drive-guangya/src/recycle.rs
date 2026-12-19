@@ -1,4 +1,4 @@
-//! 回收站：列表（`dirType=4`）与清空。
+//! 回收站：列表（`dirType=4`）、单项恢复与清空。
 //!
 //! 协议依据 `docs/research/光鸭_协议.md` §4.8 与 Python
 //! `核心/接口/文件接口.py:246-283`：
@@ -6,7 +6,7 @@
 //! * 清空接口 `clear_recycle_bin` 明确不带 body，返回 `taskId`，
 //!   再用 `get_task_status` 轮询到 `status==2`（源码 UI 最长 30s）。
 //!
-//! 源码没有单项恢复/彻底删除接口，所以本模块只提供列表与清空。
+//! 源码没有单项彻底删除接口，所以本模块提供列表、单项恢复与清空。
 
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -94,7 +94,7 @@ pub(crate) async fn restore(drive: &GuangyaDrive, ids: &[String]) -> Result<OpRe
             &[],
         )
         .await?;
-    crate::files::wait_task_if_any(drive, &value).await?;
+    crate::files::wait_task_if_any(drive, &value, crate::files::TASK_WAIT_TIMEOUT_LONG).await?;
     for _ in 0..clean.len() {
         report.success();
     }

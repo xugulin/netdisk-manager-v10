@@ -723,15 +723,23 @@ fn categories_tab(app: &mut App, ui: &mut Ui, t: &Theme, caps: &DriveCaps, acts:
                             RichText::new(e.size_text()).size(11.5).color(t.text_weak),
                         ),
                     );
+                    let has_path = !e.path.trim().is_empty();
+                    let dir_text = if has_path {
+                        e.path.clone()
+                    } else {
+                        "（未知目录）".to_string()
+                    };
                     ui.add_sized(
                         [360.0, 20.0],
-                        egui::Label::new(
-                            RichText::new(e.path.clone()).size(11.0).color(t.text_weak),
-                        )
-                        .truncate(),
+                        egui::Label::new(RichText::new(dir_text).size(11.0).color(t.text_weak))
+                            .truncate(),
                     );
-                    if ui.small_button("定位").clicked() {
-                        open = Some(e.path.clone());
+                    if has_path {
+                        if ui.small_button("定位").clicked() {
+                            open = Some(e.path.clone());
+                        }
+                    } else {
+                        ui.add_enabled(false, egui::Button::new("定位").small());
                     }
                 });
             }

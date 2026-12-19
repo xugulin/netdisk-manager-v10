@@ -20,15 +20,15 @@
 //!
 //! # 能力
 //! * 扫码 / 短信 / 令牌登录，access+refresh 令牌持久化与 401 自愈；
-//! * 浏览、分页列目录、递归建目录、删除（进回收站）、直链、分享；
-//! * 回收站列表 / 清空、云添加任务创建 / 列表、上传/操作记录；
+//! * 浏览、分页列目录、递归建目录、删除（进回收站）、重命名、移动/复制、搜索；
+//! * 直链、分享（创建 / 列表 / 取消 / 解析预览 / 转存）、回收站（列表 / 恢复 / 清空）；
+//! * 云添加任务创建 / 列表、上传/操作记录、写权限探测；
 //! * 上传：MD5 → `get_res_center_token` → OSS V1 签名单 PUT（小文件）或
 //!   multipart（大文件）→ 业务完成确认 → 轮询任务；
 //! * 下载：取签名直链 → 单连接断点续传 / 多段并发（`wp-net` 下载器）；
 //! * 缩略图：列表条目映射 `thumbnail` URL，按需下载原始字节（5 MB 上限）。
 //!
-//! 不支持的 Drive 能力（无服务端接口）：重命名、移动/复制、搜索、回收站单项
-//! 恢复/彻底删除、分享解析/转存、分类浏览。
+//! 仍不支持的 Drive 能力（无服务端接口）：回收站单项彻底删除、分类浏览。
 //!
 //! # 线程安全
 //! 内部实例 `GuangyaDrive` 只使用 `Mutex<Option<...>>` 保护扫码/短信临时状态，
@@ -491,8 +491,8 @@ impl Drive for GuangyaDrive {
     }
 
     // 回收站在 recycle.rs，上传/操作记录在 records.rs，云添加在 cloud_add.rs。
-    // 恢复/彻底删除/分享解析/转存/分类浏览没有服务端接口，沿用 trait 默认
-    // 的 Unsupported 实现（caps 中也已标为 false）。
+    // 回收站单项彻底删除/分类浏览没有服务端接口，沿用 trait 默认的 Unsupported
+    // 实现（caps 中对应能力为 false）。
     async fn recycle_list(&self) -> Result<Vec<wp_core::model::RecycleEntry>> {
         recycle::list(self).await
     }
@@ -521,9 +521,30 @@ impl Drive for GuangyaDrive {
         let name = format!(".wp_probe_{}", wp_core::util::random_hex(8));
         let path = format!("/{name}");
         files::ensure_dir(self, &path).await?;
-        let _ = files::delete(self, &[path]).await;
+        let report = files::delete(self, &[path.clone()]).await.map_err(|e| {
+            Error::other(format!(
+                "光鸭云盘写入正常，但清理探测目录 {path} 失败：{e}；请手动删除"
+            ))
+        })?;
+        probe_cleanup_check(&path, &report)?;
         Ok("光鸭云盘写入正常".to_string())
     }
+}
+
+/// write_probe 清理探测目录失败时给出可读错误（纯逻辑，便于单测）。
+pub(crate) fn probe_cleanup_check(path: &str, report: &wp_core::model::OpReport) -> Result<()> {
+    if report.failed == 0 {
+        return Ok(());
+    }
+    let detail = report.errors.join("；");
+    let detail = if detail.is_empty() {
+        String::new()
+    } else {
+        format!("：{detail}")
+    };
+    Err(Error::other(format!(
+        "光鸭云盘写入正常，但清理探测目录 {path} 失败{detail}；请手动删除"
+    )))
 }
 
 /// 构造请求头；所有值必须是 ASCII（HTTP 协议要求）。
@@ -708,6 +729,24 @@ mod tests {
     fn headers_reject_non_ascii() {
         assert!(headers(&[("x-test", "中文")]).is_err());
         assert!(headers(&[("x-test", "ok")]).is_ok());
+    }
+
+    #[test]
+    fn write_probe_cleanup_failure_is_reported() {
+        use wp_core::model::OpReport;
+
+        let mut ok = OpReport::default();
+        ok.success();
+        probe_cleanup_check("/.wp_probe_x", &ok).unwrap();
+
+        let mut failed = OpReport::default();
+        failed.fail("/.wp_probe_x：文件不存在");
+        let err = probe_cleanup_check("/.wp_probe_x", &failed).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("光鸭云盘写入正常"), "{text}");
+        assert!(text.contains("清理探测目录 /.wp_probe_x 失败"), "{text}");
+        assert!(text.contains("文件不存在"), "{text}");
+        assert!(text.contains("请手动删除"), "{text}");
     }
 
     #[tokio::test]

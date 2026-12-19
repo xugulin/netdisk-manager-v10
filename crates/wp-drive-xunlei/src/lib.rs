@@ -441,4 +441,27 @@ mod tests {
         assert!(access.starts_with("eyJ"));
         assert_eq!(refresh, "a1.rt");
     }
+
+    #[test]
+    fn caps_advertises_completed_features() {
+        let dir = std::env::temp_dir().join(format!(
+            "wp-xunlei-caps-{}-{}",
+            std::process::id(),
+            wp_core::util::random_hex(4)
+        ));
+        let drive = create(DriveInit {
+            id: "xunlei".into(),
+            name: String::new(),
+            data_dir: dir.clone(),
+            threads: 0,
+            verbose: false,
+        })
+        .unwrap();
+        let c = drive.caps();
+        assert!(c.search && c.share && c.share_info && c.share_save);
+        assert!(c.recycle && c.recycle_list && c.recycle_restore && c.recycle_delete && c.recycle_clear);
+        assert!(c.cloud_add && c.cloud_tasks && c.categories);
+        assert!(!c.upload_records);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

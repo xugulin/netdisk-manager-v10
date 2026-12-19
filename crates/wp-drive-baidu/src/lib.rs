@@ -234,9 +234,9 @@ pub(crate) fn map_errno(code: i64, v: &Value) -> Error {
         132 => Error::server(
             132,
             if msg.is_empty() {
-                "操作被风控拦截，需要人工完成短信验证（errno:132）".to_string()
+                "操作被风控拦截，需要人工完成短信验证（errno:132）；请前往网页版回收站操作：https://pan.baidu.com/disk/main#/recycle".to_string()
             } else {
-                format!("操作被风控拦截，需要人工完成短信验证（errno:132）：{msg}")
+                format!("操作被风控拦截，需要人工完成短信验证（errno:132）：{msg}；请前往网页版回收站操作：https://pan.baidu.com/disk/main#/recycle")
             },
         ),
         404 => Error::not_found(if msg.is_empty() {

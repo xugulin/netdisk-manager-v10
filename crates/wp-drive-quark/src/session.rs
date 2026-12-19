@@ -46,6 +46,57 @@ const NON_RETRYABLE: [&str; 7] = [
     "share not found",
 ];
 
+/// 默认任务等待超时（秒）：适用于移动/删除/重命名等短任务。
+pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 60;
+/// 轮询任务遇到非认证错误时的基础重试间隔（毫秒）。
+const TASK_POLL_RETRY_BASE_MS: u64 = 1_000;
+/// 轮询任务遇到非认证错误时的最大重试间隔（毫秒）。
+const TASK_POLL_RETRY_MAX_MS: u64 = 5_000;
+
+/// 轮询重试间隔：1s、2s、4s、5s 封顶。
+fn task_poll_retry_gap_ms(consecutive_failures: u32) -> u64 {
+    let shift = consecutive_failures.saturating_sub(1).min(3);
+    (TASK_POLL_RETRY_BASE_MS << shift).min(TASK_POLL_RETRY_MAX_MS)
+}
+
+/// 任务轮询失败后是否值得在总超时内继续重试。
+///
+/// 只重试临时性/传输类错误（网络失败、限流、5xx、响应异常等）；认证失效、
+/// 资源不存在、明确的业务错误以及用户取消都立即返回，避免长时间空等。
+fn task_poll_error_retryable(err: &Error) -> bool {
+    match err {
+        Error::Auth(_) | Error::NotFound(_) | Error::Unsupported(_) | Error::Canceled(_) => false,
+        Error::Network(_) | Error::Io(_) => true,
+        // `get` 返回 Other 通常来自响应不是合法 JSON 等整体响应异常。
+        Error::Other(_) => true,
+        // 429 / 5xx / -1 / 0 等临时服务端错误可重试；明确的业务码快速失败。
+        Error::Server { code, .. } => {
+            *code == 429 || *code == -1 || *code == 0 || (500..=599).contains(&code.abs())
+        }
+    }
+}
+
+/// 任务等待超时的统一错误文案。
+///
+/// 超时只代表本次等待结束，服务端任务可能仍在后台执行；明确提示用户稍后
+/// 刷新确认、不要立即重试，避免复制/转存等操作产生重复副本。
+fn task_wait_timeout_error(
+    description: &str,
+    timeout: Duration,
+    attempts: u32,
+    task_id: &str,
+    last_poll_error: Option<&str>,
+) -> Error {
+    let mut msg = format!(
+        "{description}超时（{} 秒，轮询 {attempts} 次，task_id={task_id}）：服务端任务可能仍在后台执行，请稍后刷新确认；切勿立即重试，以免产生重复副本或重复任务",
+        timeout.as_secs()
+    );
+    if let Some(detail) = last_poll_error {
+        msg.push_str(&format!("；最后一次轮询错误：{detail}"));
+    }
+    Error::other(msg)
+}
+
 /// 落盘的凭证结构（Python 兼容）。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CredentialFile {
@@ -530,12 +581,25 @@ impl Api {
 
     // ───────────────────────── 任务 ─────────────────────────
 
-    /// 轮询 `GET task` 直到完成。`timeout` 默认 60 秒。
+    /// 轮询 `GET task` 直到完成。默认 60 秒，适用于移动/删除/重命名等短任务；
+    /// 复制等慢任务请用 [`wait_task_timeout`] 指定更长超时。
     pub async fn wait_task(&self, task_id: &str, description: &str) -> Result<Value> {
-        self.wait_task_timeout(task_id, description, Duration::from_secs(60))
-            .await
+        self.wait_task_timeout(
+            task_id,
+            description,
+            Duration::from_secs(DEFAULT_TASK_TIMEOUT_SECS),
+        )
+        .await
     }
 
+    /// 轮询 `GET task` 直到任务完成（`status == 2`）或超过 `timeout`。
+    ///
+    /// * 认证错误（Cookie 失效）立即返回，提示重新登录；
+    /// * 轮询期间的非认证传输类错误（网络抖动、限流、5xx、响应异常）不会
+    ///   立刻中断等待，而是退避后在总超时内继续重试；认证失效、资源不存在
+    ///   或明确的业务错误仍立即返回；
+    /// * 超时只结束本次等待：服务端任务可能仍在后台执行，错误文案会提示
+    ///   稍后刷新确认、不要立即重试，避免复制等操作产生重复副本。
     pub async fn wait_task_timeout(
         &self,
         task_id: &str,
@@ -547,19 +611,52 @@ impl Api {
         }
         let started = Instant::now();
         let mut retry_index = 0i64;
+        let mut poll_attempts = 0u32;
+        let mut poll_failures = 0u32;
+        let mut last_poll_error: Option<String> = None;
         loop {
             if started.elapsed() >= timeout {
-                return Err(Error::other(format!(
-                    "{description}超时（{} 秒，轮询 {retry_index} 次，task_id={task_id}）",
-                    timeout.as_secs()
-                )));
+                return Err(task_wait_timeout_error(
+                    description,
+                    timeout,
+                    poll_attempts,
+                    task_id,
+                    last_poll_error.as_deref(),
+                ));
             }
+            poll_attempts = poll_attempts.saturating_add(1);
             let params = vec![
                 ("task_id".to_string(), task_id.to_string()),
                 ("retry_index".to_string(), retry_index.to_string()),
             ];
-            let resp = self.get("task", params).await?;
-            retry_index += 1;
+            let resp = match self.get("task", params).await {
+                Ok(v) => {
+                    poll_failures = 0;
+                    last_poll_error = None;
+                    retry_index += 1;
+                    v
+                }
+                Err(e) if e.is_auth() => return Err(e),
+                Err(e) if !task_poll_error_retryable(&e) => return Err(e),
+                Err(e) => {
+                    // 非认证错误不立即中断：任务可能仍在后台执行，一次网络抖动
+                    // 就报失败会诱导用户重试，复制/转存可能因此产生重复副本。
+                    poll_failures = poll_failures.saturating_add(1);
+                    let detail = wp_core::error::err_line(&e);
+                    wp_core::log_warn!(
+                        "夸克",
+                        "{description}任务轮询失败（第 {poll_failures} 次，将在总超时内重试）：{detail}"
+                    );
+                    last_poll_error = Some(detail);
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        continue;
+                    }
+                    let gap = Duration::from_millis(task_poll_retry_gap_ms(poll_failures));
+                    tokio::time::sleep(gap.min(remaining)).await;
+                    continue;
+                }
+            };
             let data = resp.get("data").cloned().unwrap_or(Value::Null);
             let status = as_i64(data.get("status")).unwrap_or(-1);
             let message = as_str(data.get("message")).unwrap_or_default();
@@ -593,7 +690,8 @@ impl Api {
             let gap = as_i64(data.get("tq_gap"))
                 .map(|ms| (ms as f64 / 1000.0).clamp(0.2, 5.0))
                 .unwrap_or(1.0);
-            tokio::time::sleep(Duration::from_secs_f64(gap)).await;
+            let remaining = timeout.saturating_sub(started.elapsed());
+            tokio::time::sleep(Duration::from_secs_f64(gap).min(remaining)).await;
         }
     }
 }
@@ -825,6 +923,84 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600, "凭证文件必须是 0600");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_poll_retry_gap_backs_off_and_caps() {
+        assert_eq!(task_poll_retry_gap_ms(0), 1_000);
+        assert_eq!(task_poll_retry_gap_ms(1), 1_000);
+        assert_eq!(task_poll_retry_gap_ms(2), 2_000);
+        assert_eq!(task_poll_retry_gap_ms(3), 4_000);
+        assert_eq!(task_poll_retry_gap_ms(4), 5_000);
+        assert_eq!(task_poll_retry_gap_ms(99), 5_000);
+    }
+
+    #[test]
+    fn task_poll_retries_only_transient_errors() {
+        // 传输/临时故障在总超时内重试。
+        assert!(task_poll_error_retryable(&Error::network("连接重置")));
+        assert!(task_poll_error_retryable(&Error::other(
+            "响应不是合法 JSON"
+        )));
+        assert!(task_poll_error_retryable(&Error::server(429, "限流")));
+        assert!(task_poll_error_retryable(&Error::server(
+            502,
+            "bad gateway"
+        )));
+        assert!(task_poll_error_retryable(&Error::server(-1, "系统繁忙")));
+        // 认证失效、资源不存在、业务码错误、取消立即返回。
+        assert!(!task_poll_error_retryable(&Error::auth("登录失效")));
+        assert!(!task_poll_error_retryable(&Error::not_found("任务不存在")));
+        assert!(!task_poll_error_retryable(&Error::server(41017, "禁止")));
+        assert!(!task_poll_error_retryable(&Error::server(3, "任务失败")));
+        assert!(!task_poll_error_retryable(&Error::Canceled("取消".into())));
+    }
+
+    #[test]
+    fn task_timeout_message_explains_background_execution() {
+        let e = task_wait_timeout_error(
+            "复制",
+            Duration::from_secs(600),
+            12,
+            "task-1",
+            Some("网络错误：连接超时"),
+        );
+        let text = e.to_string();
+        assert!(text.contains("复制超时"), "{text}");
+        assert!(text.contains("600 秒"), "{text}");
+        assert!(text.contains("轮询 12 次"), "{text}");
+        assert!(text.contains("task_id=task-1"), "{text}");
+        assert!(text.contains("可能仍在后台执行"), "{text}");
+        assert!(text.contains("稍后刷新确认"), "{text}");
+        assert!(text.contains("切勿立即重试"), "{text}");
+        assert!(text.contains("重复副本"), "{text}");
+        assert!(
+            text.contains("最后一次轮询错误：网络错误：连接超时"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_task_timeout_edge_cases_do_not_hit_network() {
+        let dir = tmp_dir("wait-timeout");
+        let api = Api::new(dir.clone()).unwrap();
+        // 空 task_id 直接报错。
+        let e = api
+            .wait_task_timeout("", "复制", Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("task_id 为空"));
+        // 0 超时立即返回超时提示（不依赖网络/登录态）。
+        let e = api
+            .wait_task_timeout("t-1", "复制", Duration::ZERO)
+            .await
+            .unwrap_err();
+        let text = e.to_string();
+        assert!(text.contains("复制超时"), "{text}");
+        assert!(text.contains("可能仍在后台执行"), "{text}");
+        assert!(text.contains("刷新确认"), "{text}");
+        assert!(text.contains("重复副本"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

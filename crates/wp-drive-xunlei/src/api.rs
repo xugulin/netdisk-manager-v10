@@ -14,6 +14,7 @@ use crate::{
 use md5::{Digest, Md5};
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -353,7 +354,8 @@ impl Api {
         page_token: &str,
     ) -> Result<Value> {
         let mut access = self.ensure_access().await?;
-        for attempt in 0..2 {
+        let mut refreshed = false;
+        loop {
             let s = self.snapshot();
             let mut query: Vec<(&str, String)> = vec![
                 ("keyword", keyword.to_string()),
@@ -385,9 +387,16 @@ impl Api {
                 .text()
                 .await
                 .map_err(|e| Error::network(format!("读取迅雷搜索响应失败：{e}")))?;
-            if status.as_u16() == 401 && attempt == 0 {
-                access = self.refresh_access(Some(&access)).await?;
-                continue;
+            if status.as_u16() == 401 {
+                if !refreshed {
+                    refreshed = true;
+                    access = self.refresh_access(Some(&access)).await?;
+                    continue;
+                }
+                return Err(Error::auth(format!(
+                    "迅雷搜索鉴权失败：HTTP 401（{}）",
+                    snippet(&text, 200)
+                )));
             }
             if !status.is_success() {
                 return Err(Error::server(
@@ -399,10 +408,15 @@ impl Api {
                     ),
                 ));
             }
-            return serde_json::from_str::<Value>(&text)
-                .map_err(|e| Error::other(format!("迅雷搜索响应不是合法 JSON：{e}")));
+            let v: Value = serde_json::from_str(&text)
+                .map_err(|e| Error::other(format!("迅雷搜索响应不是合法 JSON：{e}")))?;
+            // 搜索服务出错时可能仍是 HTTP 200，只在 body 里给 error/error_code；
+            // 不识别就会被上层当成“没有搜索结果”。
+            if let Some(body) = error_fields(&v) {
+                return Err(map_error_body(body, "迅雷搜索", 200));
+            }
+            return Ok(v);
         }
-        Err(Error::auth("迅雷搜索鉴权失败：access_token 已失效"))
     }
 
     async fn request(
@@ -603,6 +617,311 @@ pub fn response_detail(v: &Option<Value>, text: &str) -> String {
     }
 }
 
+fn is_success_word(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t == "成功" || t == "操作成功" {
+        return true;
+    }
+    matches!(t.to_ascii_lowercase().as_str(), "success" | "ok" | "0")
+}
+
+/// 响应体里的错误信息（`error` / `error_code` / `error_description`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApiErrorBody {
+    pub error: String,
+    pub description: String,
+    pub code: Option<i64>,
+}
+
+impl ApiErrorBody {
+    pub(crate) fn detail(&self) -> String {
+        let err = self.error.trim();
+        let desc = self.description.trim();
+        if !desc.is_empty() {
+            if err.is_empty()
+                || err.eq_ignore_ascii_case(desc)
+                || err.starts_with("error_code=")
+            {
+                desc.to_string()
+            } else {
+                format!("{desc}（{err}）")
+            }
+        } else if !err.is_empty() {
+            err.to_string()
+        } else {
+            match self.code {
+                Some(code) => format!("error_code={code}"),
+                None => "未知错误".to_string(),
+            }
+        }
+    }
+}
+
+/// 识别响应体中的非成功错误（顶层与 `data` 两层都看）。
+///
+/// 判定：`error` 非空且不是 success/ok，或 `error_code` 非 0，或
+/// `error_description` 非空且不是 success/ok（后者覆盖只有描述没有错误码的响应）。
+pub(crate) fn error_fields(v: &Value) -> Option<ApiErrorBody> {
+    for scope in [data_of(v), v] {
+        let error = field_str(scope, &["error", "error_msg", "errorMsg"]).unwrap_or_default();
+        let description =
+            field_str(scope, &["error_description", "errorDescription"]).unwrap_or_default();
+        let code = scope
+            .get("error_code")
+            .or_else(|| scope.get("errorCode"))
+            .and_then(value_i64);
+        let err_bad = !is_success_word(&error);
+        let code_bad = code.map(|c| c != 0).unwrap_or(false);
+        let desc_bad = !description.is_empty() && !is_success_word(&description);
+        if err_bad || code_bad || desc_bad {
+            let display_error = if err_bad {
+                error
+            } else if let Some(c) = code {
+                format!("error_code={c}")
+            } else {
+                description.clone()
+            };
+            return Some(ApiErrorBody {
+                error: display_error,
+                description,
+                code,
+            });
+        }
+    }
+    None
+}
+
+/// 把响应体错误映射成统一 `Error`。
+pub(crate) fn map_error_body(body: ApiErrorBody, context: &str, default_code: i64) -> Error {
+    let name = body.error.to_ascii_lowercase();
+    let detail = body.detail();
+    let auth = matches!(
+        name.as_str(),
+        "unauthenticated" | "invalid_token" | "token_expired" | "unauthorized" | "auth_failed"
+    ) || matches!(body.code, Some(4121 | 4122 | 10 | 16));
+    if auth {
+        return Error::auth(format!("{context}登录已失效：{detail}"));
+    }
+    if matches!(
+        name.as_str(),
+        "not_found" | "file_not_found" | "not_exist" | "not_exists"
+    ) || body.code == Some(404)
+    {
+        return Error::not_found(format!("{context}资源不存在：{detail}"));
+    }
+    Error::server(
+        body.code.unwrap_or(default_code),
+        format!("{context}接口错误：{detail}"),
+    )
+}
+
+/// 从响应体提取“失败项”（id → 原因）。
+///
+/// 兼容 `failed_ids` / `fail_file_ids` / `failed_files` / `failed_tasks` 等
+/// 数组或 map，以及 `files` / `items` / `tasks` 里带失败标记的条目。
+/// 用于转存、批量删除这类可能部分成功的接口，避免把请求数当成功数。
+pub(crate) fn failure_items(v: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let root = data_of(v);
+    let mut scopes: Vec<Value> = vec![root.clone()];
+    push_params_scope(root, &mut scopes);
+    if !std::ptr::eq(root, v) {
+        scopes.push(v.clone());
+        push_params_scope(v, &mut scopes);
+    }
+    for scope in &scopes {
+        for key in [
+            "failed_ids",
+            "fail_ids",
+            "failed_file_ids",
+            "fail_file_ids",
+            "failedFileIds",
+            "failFileIds",
+            "failed_files",
+            "fail_files",
+            "failed_items",
+            "failed_tasks",
+            "fail_list",
+            "failed",
+        ] {
+            if let Some(val) = scope.get(key) {
+                collect_failures(val, &mut out, true);
+            }
+        }
+        for key in ["files", "items", "tasks"] {
+            if let Some(arr) = scope.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    collect_failures(item, &mut out, false);
+                }
+            }
+        }
+    }
+    // 按 id 去重（保留首次出现顺序，后者有更具体原因时覆盖）。
+    let mut merged: Vec<(String, String)> = Vec::new();
+    for (id, reason) in out {
+        if let Some(existing) = merged.iter_mut().find(|(x, _)| *x == id) {
+            if !reason.is_empty() && existing.1.is_empty() {
+                existing.1 = reason;
+            }
+        } else {
+            merged.push((id, reason));
+        }
+    }
+    merged
+}
+
+/// `params` 可能是对象，也可能是 JSON 字符串；解析后作为额外作用域。
+fn push_params_scope(scope: &Value, out: &mut Vec<Value>) {
+    match scope.get("params") {
+        Some(Value::Object(_)) => {
+            if let Some(p) = scope.get("params") {
+                out.push(p.clone());
+            }
+        }
+        Some(Value::String(s)) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(s.trim()) {
+                if parsed.is_object() {
+                    out.push(parsed);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn error_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.trim().to_string(),
+        Value::Object(_) => field_str(
+            v,
+            &[
+                "message",
+                "msg",
+                "error",
+                "error_description",
+                "errorDescription",
+            ],
+        )
+        .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn failure_reason(item: &Value) -> String {
+    field_str(
+        item,
+        &[
+            "error",
+            "error_description",
+            "errorDescription",
+            "error_msg",
+            "errorMsg",
+            "message",
+            "msg",
+            "reason",
+        ],
+    )
+    .or_else(|| item.get("error").map(error_text).filter(|s| !s.is_empty()))
+    .unwrap_or_default()
+}
+
+fn failure_id(item: &Value) -> Option<String> {
+    field_str(
+        item,
+        &[
+            "id",
+            "file_id",
+            "fileId",
+            "source_file_id",
+            "sourceFileId",
+            "fid",
+            "task_id",
+            "taskId",
+            "key",
+        ],
+    )
+}
+
+fn collect_failures(val: &Value, out: &mut Vec<(String, String)>, assume_failed: bool) {
+    match val {
+        Value::String(s) => {
+            let id = s.trim();
+            if !id.is_empty() {
+                out.push((id.to_string(), "服务端标记失败".to_string()));
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_failures(item, out, assume_failed);
+            }
+        }
+        Value::Object(_) => {
+            if let Some(id) = failure_id(val) {
+                let explicit_error = field_str(
+                    val,
+                    &[
+                        "error",
+                        "error_description",
+                        "errorDescription",
+                        "error_msg",
+                        "errorMsg",
+                    ],
+                );
+                let status_failed = field_str(val, &["status", "state"])
+                    .map(|s| {
+                        let l = s.to_ascii_lowercase();
+                        l.contains("fail") || l.contains("error") || l.contains("cancel")
+                    })
+                    .unwrap_or(false);
+                let failed = assume_failed
+                    || status_failed
+                    || explicit_error.is_some()
+                    || val.get("success").and_then(Value::as_bool) == Some(false)
+                    || val.get("failed").and_then(Value::as_bool) == Some(true);
+                if failed {
+                    // 成功条目即使带 "message":"ok" 也不能被当失败；只有失败条目/
+                    // 明确 error 字段才取原因。
+                    let reason = if assume_failed || status_failed {
+                        failure_reason(val)
+                    } else {
+                        explicit_error.unwrap_or_default()
+                    };
+                    out.push((id, reason));
+                }
+            } else if assume_failed {
+                // map 形式：{"文件id": "失败原因"} 或 {"文件id": {...}}
+                for (k, v) in val.as_object().into_iter().flatten() {
+                    let reason = error_text(v);
+                    if !k.trim().is_empty() {
+                        out.push((
+                            k.trim().to_string(),
+                            if reason.is_empty() {
+                                "服务端标记失败".to_string()
+                            } else {
+                                reason
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 翻页游标保护：空 token、与当前相同、或历史上已出现过时返回 `None`（停止翻页）。
+pub(crate) fn advance_page_token(
+    current: &str,
+    next: String,
+    seen: &mut HashSet<String>,
+) -> Option<String> {
+    let next = next.trim().to_string();
+    if next.is_empty() || next == current.trim() || !seen.insert(next.clone()) {
+        return None;
+    }
+    Some(next)
+}
+
 pub fn snippet(text: &str, max: usize) -> String {
     let s = text.trim().replace(['\r', '\n'], " ");
     if s.chars().count() <= max {
@@ -629,5 +948,82 @@ mod tests {
             a,
             web_captcha_sign("0123456789abcdef0123456789abcdef", 1_700_000_000_001)
         );
+    }
+
+    #[test]
+    fn maps_search_error_body_variants() {
+        let ok = json!({"Files": [], "TotalCount": 0, "error": "success", "error_code": 0});
+        assert!(error_fields(&ok).is_none());
+        let ok = json!({"error": 0, "error_description": "成功"});
+        assert!(error_fields(&ok).is_none());
+
+        let auth = json!({"error": "unauthenticated", "error_description": "token expired"});
+        let err = map_error_body(error_fields(&auth).unwrap(), "迅雷搜索", 200);
+        assert_eq!(err.kind(), wp_core::ErrorKind::Auth, "{err}");
+
+        let code_auth = json!({"data": {"error_code": 4121}});
+        let err = map_error_body(error_fields(&code_auth).unwrap(), "迅雷搜索", 200);
+        assert_eq!(err.kind(), wp_core::ErrorKind::Auth, "{err}");
+
+        let server = json!({
+            "error": "invalid_param",
+            "error_code": 123,
+            "error_description": "keyword too long",
+        });
+        let err = map_error_body(error_fields(&server).unwrap(), "迅雷搜索", 200);
+        assert_eq!(err.kind(), wp_core::ErrorKind::Server, "{err}");
+        assert!(err.to_string().contains("123"), "{err}");
+        assert!(err.to_string().contains("keyword too long"), "{err}");
+
+        // 只有 error_description 的 HTTP 200 错误不能当成功。
+        let desc_only = json!({"error_description": "search service busy"});
+        assert!(error_fields(&desc_only).is_some());
+    }
+
+    #[test]
+    fn page_token_guard_stops_repeats() {
+        let mut seen = HashSet::new();
+        assert_eq!(
+            advance_page_token("", "p1".into(), &mut seen),
+            Some("p1".into())
+        );
+        assert_eq!(advance_page_token("p1", "p1".into(), &mut seen), None);
+        assert_eq!(advance_page_token("p1", "".into(), &mut seen), None);
+        assert_eq!(
+            advance_page_token("p1", "p2".into(), &mut seen),
+            Some("p2".into())
+        );
+        // 回到了更早的 token：再翻就会死循环。
+        assert_eq!(advance_page_token("p2", "p1".into(), &mut seen), None);
+    }
+
+    #[test]
+    fn failure_items_parses_ids_and_reasons() {
+        let v = json!({
+            "data": {
+                "params": {"failed_file_ids": ["f2"]},
+                "failed_files": [
+                    {"file_id": "f3", "error": "空间不足"},
+                    {"id": "f4", "status": "FAILED"}
+                ],
+                "files": [
+                    {"id": "f1", "status": "success"},
+                    {"id": "f7", "status": "success", "message": "ok"},
+                    {"id": "f5", "status": "error", "message": "被风控"}
+                ],
+                "failed_ids": {"f6": "已过期"}
+            }
+        });
+        let got = failure_items(&v);
+        let ids: Vec<&str> = got.iter().map(|(id, _)| id.as_str()).collect();
+        assert!(ids.contains(&"f2"), "{got:?}");
+        assert!(ids.contains(&"f3"), "{got:?}");
+        assert!(ids.contains(&"f4"), "{got:?}");
+        assert!(ids.contains(&"f5"), "{got:?}");
+        assert!(ids.contains(&"f6"), "{got:?}");
+        assert!(!ids.contains(&"f1"), "{got:?}");
+        assert!(!ids.contains(&"f7"), "成功条目带 message=ok 不能算失败：{got:?}");
+        assert!(got.iter().any(|(id, why)| id == "f3" && why == "空间不足"));
+        assert!(got.iter().any(|(id, why)| id == "f6" && why == "已过期"));
     }
 }

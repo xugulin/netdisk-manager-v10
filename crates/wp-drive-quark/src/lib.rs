@@ -436,7 +436,8 @@ impl Drive for QuarkDrive {
             },
             mkdir: true,
             rename: true,
-            // 支持移动；复制没有官方接口，copy_entries 返回 Unsupported。
+            // 支持移动与复制：`file/move`、`file/copy` 均为异步任务；
+            // 复制可能耗时较长，使用按体积/条目数放宽的长超时等待。
             move_copy: true,
             search: true,
             share: true,
@@ -720,6 +721,7 @@ mod tests {
         let c = d.caps();
         assert!(c.auth.qr && c.auth.cookie);
         assert!(c.upload && c.download && c.share && c.direct_link && c.search);
+        assert!(c.move_copy, "移动与复制均已实现，应宣告 move_copy");
         assert!(c.recycle);
         assert!(c.recycle_list && c.recycle_restore && c.recycle_delete && c.recycle_clear);
         assert!(c.share_info && c.share_save);
