@@ -209,6 +209,7 @@ impl Default for AppConfig {
                 DriveConfig::new("baidu", DriveKind::Baidu, "百度网盘"),
                 DriveConfig::new("quark", DriveKind::Quark, "夸克网盘"),
                 DriveConfig::new("guangya", DriveKind::Guangya, "光鸭云盘"),
+                DriveConfig::new("xunlei", DriveKind::Xunlei, "迅雷云盘"),
                 DriveConfig::new("local", DriveKind::Local, "本机"),
                 DriveConfig::new("demo", DriveKind::Fake, "演示网盘"),
             ],

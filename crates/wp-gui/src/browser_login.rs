@@ -53,6 +53,7 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Baidu => "https://pan.baidu.com/",
         DriveKind::Quark => "https://pan.quark.cn/",
         DriveKind::Guangya => "https://www.guangyapan.com/",
+        DriveKind::Xunlei => "https://pan.xunlei.com/",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -64,6 +65,7 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         DriveKind::Baidu => &["BDUSS", "STOKEN"],
         // 夸克 Cookie 登录校验要求 __kps + __uid（下载直链建议再有 __puus）
         DriveKind::Quark => &["__kps", "__uid"],
+        DriveKind::Xunlei => &[],
         _ => &[],
     }
 }
@@ -74,6 +76,7 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
     match kind {
         DriveKind::Baidu => d == "baidu.com" || d.ends_with(".baidu.com"),
         DriveKind::Quark => d == "quark.cn" || d.ends_with(".quark.cn"),
+        DriveKind::Xunlei => d == "xunlei.com" || d.ends_with(".xunlei.com"),
         _ => false,
     }
 }
@@ -897,6 +900,65 @@ fn poll_cookies(ws_url: &str, kind: DriveKind) -> std::result::Result<Option<Str
     Ok(format_cookie_header(&cookies, kind))
 }
 
+/// 迅雷网页登录态在 localStorage（`credentials_<clientId>` + `captcha_<clientId>`），
+/// 不在 Cookie 里；这里用 CDP Runtime.evaluate 读取当前页面 localStorage，返回整段 JSON。
+fn poll_xunlei_credentials(ws_url: &str) -> std::result::Result<Option<String>, String> {
+    const CLIENT_ID: &str = "Xqp0kJBXWhwaTpB6";
+    let mut s = ws_connect(ws_url)?;
+    let expr = r#"(function(){try{
+      var out={};
+      for(var i=0;i<localStorage.length;i++){
+        var k=localStorage.key(i);
+        if(k&&(k.indexOf('credentials_')===0||k.indexOf('captcha_')===0)){
+          out[k]=localStorage.getItem(k);
+        }
+      }
+      out['__cookies']=document.cookie;
+      return JSON.stringify(out);
+    }catch(e){return '';}})()"#;
+    let result = cdp_call(
+        &mut s,
+        1,
+        "Runtime.evaluate",
+        json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
+    )?;
+    let value = result
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(value) else {
+        return Ok(None);
+    };
+    let prefix = format!("credentials_{CLIENT_ID}");
+    let ready = v
+        .as_object()
+        .map(|m| {
+            m.iter().any(|(k, cv)| {
+                k.starts_with(&prefix)
+                    && cv.as_str().is_some_and(|text| {
+                        serde_json::from_str::<Value>(text)
+                            .ok()
+                            .is_some_and(|inner| {
+                                inner.get("access_token").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                                    || inner
+                                        .get("refresh_token")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|s| !s.is_empty())
+                            })
+                    })
+            })
+        })
+        .unwrap_or(false);
+    if !ready {
+        return Ok(None);
+    }
+    Ok(Some(value.to_string()))
+}
+
 /// 百度补偿导航策略：**只在登录已发生（有 BDUSS）但还缺 pan 域 STOKEN 时**导航，
 /// 且总次数有上限。登录前绝不能导航——会把用户正在填的短信/密码表单刷掉。
 fn should_nudge_pan(cookies: &[CdpCookie], nudges_done: u32) -> bool {
@@ -1083,7 +1145,12 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                         }
                     }
                 }
-                match poll_cookies(&ws, kind) {
+                let polled = if matches!(kind, DriveKind::Xunlei) {
+                    poll_xunlei_credentials(&ws)
+                } else {
+                    poll_cookies(&ws, kind)
+                };
+                match polled {
                     Ok(Some(cookies)) => break Ok(Some(cookies)),
                     Ok(None) => {
                         // 百度：登录已发生但缺 pan 域 STOKEN 时，才导航回 pan 触发会话下发；
@@ -1718,5 +1785,33 @@ mod tests {
         assert!(cookies.contains("BDUSS=mockbduss"));
         assert!(cookies.contains("STOKEN=mockstoken"));
         handle.join().ok();
+    }
+
+    /// 真机联调用：连接已登录的迅雷内置 Chromium（`--remote-debugging-port=9333`），
+    /// 验证 `poll_xunlei_credentials` 能从 localStorage 读到登录态。
+    /// 默认忽略，避免 CI 依赖外部浏览器。
+    #[test]
+    #[ignore = "needs a logged-in pan.xunlei.com Chrome on 127.0.0.1:9333"]
+    fn xunlei_live_localstorage_capture() {
+        let list = cdp_http_json(9333, "/json/list").expect("CDP 调试端口应可用");
+        let mut ws = None;
+        for t in list.as_array().into_iter().flatten() {
+            if t.get("type").and_then(Value::as_str) == Some("page")
+                && t.get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| u.contains("pan.xunlei.com"))
+            {
+                ws = t
+                    .get("webSocketDebuggerUrl")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                break;
+            }
+        }
+        let ws = ws.expect("应存在 pan.xunlei.com 页面 target");
+        let got = poll_xunlei_credentials(&ws)
+            .expect("CDP 调用应成功")
+            .expect("已登录页面应取到 credentials_Xqp0kJBXWhwaTpB6");
+        assert!(got.contains("credentials_Xqp0kJBXWhwaTpB6"));
     }
 }

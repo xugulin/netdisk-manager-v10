@@ -44,7 +44,7 @@ jobs:
         run: cargo build --release -p wp-gui -p wp-cli
 
       - name: 单元测试
-        run: cargo test --release -p wp-core -p wp-net -p wp-drive -p wp-drive-baidu -p wp-drive-quark -p wp-transfer
+        run: cargo test --release -p wp-core -p wp-net -p wp-drive -p wp-drive-baidu -p wp-drive-quark -p wp-drive-guangya -p wp-drive-xunlei -p wp-transfer
 
       - name: 无头 GUI 冒烟 + 截图（Linux）
         if: runner.os == 'Linux'

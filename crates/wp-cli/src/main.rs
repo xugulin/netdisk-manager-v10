@@ -107,6 +107,7 @@ fn real_main() -> i32 {
         DriveKind::Baidu => wp_drive_baidu::create(init),
         DriveKind::Quark => wp_drive_quark::create(init),
         DriveKind::Guangya => wp_drive_guangya::create(init),
+        DriveKind::Xunlei => wp_drive_xunlei::create(init),
         DriveKind::Local => wp_drive::local::create(init),
         DriveKind::Fake => wp_drive::fake::create(init),
     };

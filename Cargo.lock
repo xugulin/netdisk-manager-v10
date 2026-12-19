@@ -5212,6 +5212,7 @@ dependencies = [
  "wp-drive-baidu",
  "wp-drive-guangya",
  "wp-drive-quark",
+ "wp-drive-xunlei",
  "wp-stream",
 ]
 
@@ -5323,6 +5324,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "wp-drive-xunlei"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "hmac",
+ "md-5",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tokio",
+ "url",
+ "wp-core",
+ "wp-drive",
+ "wp-net",
+]
+
+[[package]]
 name = "wp-gui"
 version = "1.0.0"
 dependencies = [
@@ -5342,6 +5365,7 @@ dependencies = [
  "wp-drive-baidu",
  "wp-drive-guangya",
  "wp-drive-quark",
+ "wp-drive-xunlei",
  "wp-media",
  "wp-media-mpv",
  "wp-net",

@@ -2004,6 +2004,7 @@ fn can_run(entry: &TaskEntry) -> bool {
 fn default_instance_concurrency(kind: DriveKind) -> usize {
     match kind {
         DriveKind::Guangya => 2,
+        DriveKind::Xunlei => 4,
         DriveKind::Baidu => 4,
         DriveKind::Quark => 4,
         DriveKind::Local | DriveKind::Fake => 16,

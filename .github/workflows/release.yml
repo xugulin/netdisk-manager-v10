@@ -57,7 +57,7 @@ jobs:
             libxi-dev libgl1-mesa-dev xvfb fonts-noto-cjk
 
       - name: 单元测试（核心/网络/驱动/传输）
-        run: cargo test --release -p wp-core -p wp-net -p wp-drive -p wp-drive-baidu -p wp-drive-quark -p wp-transfer
+        run: cargo test --release -p wp-core -p wp-net -p wp-drive -p wp-drive-baidu -p wp-drive-quark -p wp-drive-guangya -p wp-drive-xunlei -p wp-transfer
 
       - name: 编译 GUI + CLI（验证整仓可构建）
         run: cargo build --release -p wp-gui -p wp-cli

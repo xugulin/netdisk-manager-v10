@@ -51,6 +51,7 @@ fn drive_kind_desc(kind: DriveKind) -> &'static str {
         DriveKind::Baidu => "扫码 / Cookie 登录；同一家可加多个账号实例（凭证隔离）",
         DriveKind::Quark => "扫码登录；可加多个账号实例",
         DriveKind::Guangya => "扫码 / 短信 / 令牌；可加多个账号实例",
+        DriveKind::Xunlei => "内置浏览器 / 令牌登录；可加多个账号实例",
         DriveKind::Local => "浏览与传输本机文件；单实例（已有则直接切换）",
         DriveKind::Fake => "内存演示数据、无需登录；用于界面与传输演练",
     }
@@ -526,10 +527,21 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                 widgets::hint(ui, &t, browser_footer_hint());
             }
             LoginTab::Token => {
+                let token_hint = match kind {
+                    DriveKind::Xunlei => {
+                        "迅雷令牌登录：粘贴浏览器 localStorage 中 \
+                         credentials_Xqp0kJBXWhwaTpB6 的整段 JSON，\
+                         或整段登录态 JSON / 裸 refresh_token（a1. 开头）。\n\
+                         可用内置浏览器登录后自动导入，无需手工复制。"
+                    }
+                    _ => {
+                        "光鸭令牌登录：可粘贴 access token，也可粘贴登录接口返回的 JSON（含 access_token/refresh_token）。"
+                    }
+                };
                 widgets::hint(
                     ui,
                     &t,
-                    "光鸭令牌登录：可粘贴 access token，也可粘贴登录接口返回的 JSON（含 access_token/refresh_token）。",
+                    token_hint,
                 );
                 ui.add_space(4.0);
                 ui.add(
@@ -712,6 +724,7 @@ fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Baidu => "https://pan.baidu.com/",
         DriveKind::Quark => "https://pan.quark.cn/",
         DriveKind::Guangya => "https://www.guangya.com/",
+        DriveKind::Xunlei => "https://pan.xunlei.com/",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -1588,6 +1601,11 @@ fn browser_tab_hint(kind: DriveKind) -> &'static str {
             "光鸭没有 Cookie 登录通道：内置窗口会打开**设备授权页**，\n\
              在窗口里完成登录/确认（或在 App 内确认设备码）后自动导入令牌，\n\
              无需手工复制，也不需要额外安装浏览器。"
+        }
+        DriveKind::Xunlei => {
+            "迅雷没有 Cookie 登录通道：内置窗口会打开 pan.xunlei.com，\n\
+             在窗口里完成登录（扫码 / 手机号 / 密码）后自动导入 localStorage 登录态，\n\
+             无需手工复制。也可在「令牌」页粘贴整段 localStorage JSON 或 refresh_token。"
         }
         _ => {
             "百度/夸克「短信登录」在网页风控组件里，纯接口走不通。\n\

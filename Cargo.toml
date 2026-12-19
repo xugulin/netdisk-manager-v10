@@ -7,6 +7,7 @@ members = [
     "crates/wp-drive-baidu",
     "crates/wp-drive-quark",
     "crates/wp-drive-guangya",
+    "crates/wp-drive-xunlei",
     "crates/wp-transfer",
     "crates/wp-media",
     "crates/wp-media-mpv",
@@ -33,6 +34,7 @@ wp-drive = { path = "crates/wp-drive" }
 wp-drive-baidu = { path = "crates/wp-drive-baidu" }
 wp-drive-quark = { path = "crates/wp-drive-quark" }
 wp-drive-guangya = { path = "crates/wp-drive-guangya" }
+wp-drive-xunlei = { path = "crates/wp-drive-xunlei" }
 wp-transfer = { path = "crates/wp-transfer" }
 wp-media = { path = "crates/wp-media" }
 wp-media-mpv = { path = "crates/wp-media-mpv" }
