@@ -513,6 +513,16 @@ impl Drive for GuangyaDrive {
         crate::cloud_add::tasks(self).await
     }
 
+    async fn try_flash_import_md5(
+        &self,
+        name: &str,
+        size: u64,
+        md5: &str,
+        dest_dir: &str,
+    ) -> Result<Option<wp_core::model::RemoteEntry>> {
+        crate::upload::try_flash_import_md5(self, name, size, md5, dest_dir).await
+    }
+
     async fn upload_records(&self, limit: usize) -> Result<Vec<wp_core::model::UploadRecord>> {
         records::upload_records(self, limit).await
     }

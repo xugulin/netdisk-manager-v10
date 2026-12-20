@@ -360,6 +360,21 @@ pub trait Drive: Send + Sync {
         Err(Error::unsupported("该网盘不支持云任务"))
     }
 
+    // ───────────── 秒传预检（可选，实验） ─────────────
+    /// 仅凭文件名/大小/真实 MD5 尝试在目标盘“秒传导入”（0 字节）。
+    ///
+    /// 默认不支持返回 `Ok(None)`；成功返回目标盘新条目。**只允许自有/授权内容**；
+    /// 调用方必须对未命中/错误回退普通传输，不得伪造 MD5 或借此绕过会员/风控。
+    async fn try_flash_import_md5(
+        &self,
+        _name: &str,
+        _size: u64,
+        _md5: &str,
+        _dest_dir: &str,
+    ) -> Result<Option<RemoteEntry>> {
+        Ok(None)
+    }
+
     // ───────────── 记录 ─────────────
     /// 上传记录 / 最近操作记录。
     async fn upload_records(&self, _limit: usize) -> Result<Vec<UploadRecord>> {

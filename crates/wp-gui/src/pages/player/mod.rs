@@ -20,11 +20,13 @@
 mod ai_panel;
 mod ai_cache;
 mod danmaku_panel;
+mod flash_panel;
 mod overlay;
 mod subtitle_panel;
 
 pub use ai_panel::AiUi;
 pub use danmaku_panel::DanmakuUi;
+pub use flash_panel::FlashUi;
 pub use subtitle_panel::SubtitleUi;
 
 use crate::app::{App, Event, FilePickerPurpose, Page, ToastKind};
@@ -61,6 +63,8 @@ pub enum PlayerPanel {
     Subtitles,
     Danmaku,
     Ai,
+    /// 秒传加速：百度→光鸭 0 字节秒传预检 / 改播光鸭副本。
+    Flash,
 }
 
 impl PlayerPanel {
@@ -69,6 +73,7 @@ impl PlayerPanel {
             PlayerPanel::Subtitles => "字幕",
             PlayerPanel::Danmaku => "弹幕",
             PlayerPanel::Ai => "AI",
+            PlayerPanel::Flash => "秒传",
         }
     }
 
@@ -77,6 +82,7 @@ impl PlayerPanel {
             PlayerPanel::Subtitles => "💬",
             PlayerPanel::Danmaku => "🗨",
             PlayerPanel::Ai => "🤖",
+            PlayerPanel::Flash => "⚡",
         }
     }
 }
@@ -402,6 +408,8 @@ pub enum PlayerAction {
     ToggleMute,
     SetSpeed(f64),
     SwitchPanel(PlayerPanel),
+    /// 视频播放秒传加速开关（百度→光鸭，实验）：写回 download.flash_precheck。
+    SetFlashPrecheck(bool),
     /// 选择外挂字幕文件（复用内置 FilePicker）。
     PickSubtitleFile,
     /// 网盘播放终态（熔断/错误）重试：丢弃旧会话 → 重新取链（仅用户点击触发）。
@@ -621,6 +629,8 @@ pub struct PlayerUi {
     pub subtitle: SubtitleUi,
     pub danmaku: DanmakuUi,
     pub ai: AiUi,
+    /// 秒传加速面板状态（开关镜像 + 最近预检结果 + 可用账号提示）。
+    pub flash: FlashUi,
     /// 演示弹幕源数据（真实弹幕加载后替换为 DanmakuDoc；当前供 wp-danmaku 布局引擎使用）
     pub demo_comments: Vec<wp_danmaku::Comment>,
     /// wp-danmaku 布局结果（T23 车道/密度/坐标引擎）：按配置变化重建，覆盖层二分查询活跃弹幕
@@ -634,6 +644,16 @@ impl PlayerUi {
         let forced_mock = std::env::var("WP_PLAYER_ENGINE")
             .map(|v| v.eq_ignore_ascii_case("mock"))
             .unwrap_or(false);
+        let initial_panel = match std::env::var("WP_PLAYER_PANEL")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "danmaku" => PlayerPanel::Danmaku,
+            "ai" => PlayerPanel::Ai,
+            "flash" => PlayerPanel::Flash,
+            _ => PlayerPanel::Subtitles,
+        };
         Self {
             engine: None,
             real_engine: None,
@@ -657,7 +677,7 @@ impl PlayerUi {
             first_frame: false,
             fullscreen: false,
             chrome: PlayerChrome::default(),
-            panel: PlayerPanel::Subtitles,
+            panel: initial_panel,
             engine_note: None,
             error: None,
             network: None,
@@ -681,6 +701,7 @@ impl PlayerUi {
             subtitle: SubtitleUi::default(),
             danmaku: DanmakuUi::default(),
             ai: AiUi::default(),
+            flash: FlashUi::default(),
             demo_comments: overlay::demo_comments(),
             danmaku_timeline: wp_danmaku::PlacedTimeline::default(),
             danmaku_layout_key: (0, 0, 0, 0, 0, 0, 0),
@@ -1638,6 +1659,26 @@ fn buffered_percent(snap: &PlaybackSnapshot, mock_fallback: bool) -> u8 {
 
 // ═══════════════════════════ App 接线（播放器相关） ═══════════════════════════
 
+/// 秒传播放预检最小文件（与 wp-transfer 的预检阈值一致）。
+const FLASH_PLAY_MIN_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 从源条目 raw 取真实 32 位 MD5（百度 filemetas；加密/非 hex 值拒绝）。
+fn raw_entry_md5(entry: &RemoteEntry) -> Option<String> {
+    let raw = entry.raw.as_ref()?;
+    for key in ["md5", "server_md5", "content_md5", "file_md5"] {
+        if let Some(s) = raw.get(key).and_then(|v| v.as_str()) {
+            let s = s.trim();
+            if s.len() == 32
+                && s.chars().all(|c| c.is_ascii_hexdigit())
+                && !s.bytes().all(|b| b == b'0')
+            {
+                return Some(s.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
 impl App {
     /// 打开媒体源并切到播放器页（浏览器入口/外部调用方统一走这里）。
     pub fn open_player(&mut self, source: MediaSource, label: impl Into<String>) {
@@ -1716,6 +1757,40 @@ impl App {
                 return;
             }
         };
+        // task-31（实验，默认关）：点播百度视频前，若源 MD5 命中光鸭库存，则 0 字节秒传到光鸭并改播光鸭副本
+        // （光鸭直链通常 7–13MB/s，可绕开百度非 VIP 0.34–1.31Mbps 的在线瓶颈）。未命中/失败自动回退原百度播放。
+        let flash_enabled = self.cfg.download.flash_precheck && matches!(drive.kind(), DriveKind::Baidu);
+        let guangya_target: Option<(std::sync::Arc<dyn wp_drive::Drive>, String)> = if flash_enabled {
+            self.drives.iter().find_map(|s| {
+                if s.kind() == DriveKind::Guangya {
+                    s.drive.clone().map(|d| (d, s.id().to_string()))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        // 同步秒传面板：开关镜像 + 账号概览（多百度账号仅展示，不用于轮换/并发绕限速）。
+        self.player.flash.enabled = self.cfg.download.flash_precheck;
+        self.player.flash.baidu_accounts = self
+            .drives
+            .iter()
+            .filter(|s| s.kind() == DriveKind::Baidu && s.drive.is_some())
+            .map(|s| s.display().to_string())
+            .collect();
+        self.player.flash.guangya_account = self
+            .drives
+            .iter()
+            .find(|s| s.kind() == DriveKind::Guangya && s.drive.is_some())
+            .map(|s| s.display().to_string());
+        if flash_enabled {
+            self.player.flash.status = if guangya_target.is_some() {
+                "正在预检光鸭库存（命中将自动改播光鸭副本）…".into()
+            } else {
+                "已开启，但未检测到已登录的光鸭账号；继续原百度播放。".into()
+            };
+        }
         let label = label
             .filter(|l| !l.trim().is_empty())
             .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path.as_str()).to_string());
@@ -1731,12 +1806,101 @@ impl App {
             format!("正在解析网盘播放源（{drive_name}）：{label}"),
         );
         self.spawn(async move {
+            let mut play_drive = drive_for_task.clone();
+            let mut play_drive_id = drive_id_for_task.clone();
+            let mut play_path = path_for_task.clone();
+            let mut play_label = label_for_task.clone();
+            let mut used_flash = false;
+            if flash_enabled {
+                if let Some((gdrive, gid)) = guangya_target.clone() {
+                    if let Ok(Ok(ent)) = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        drive_for_task.stat(&path_for_task),
+                    )
+                    .await
+                    {
+                        if ent.size >= FLASH_PLAY_MIN_BYTES {
+                            if let Some(md5) = raw_entry_md5(&ent) {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(12),
+                                    gdrive.try_flash_import_md5(
+                                        &ent.name,
+                                        ent.size,
+                                        &md5,
+                                        "/秒传播放缓存",
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(Some(fe))) => {
+                                        if fe.id.trim().is_empty()
+                                            || fe.path.trim().is_empty()
+                                            || fe.size != ent.size
+                                        {
+                                            wp_core::log_warn!(
+                                                "播放器",
+                                                "秒传预检返回条目不完整/大小不符（id={:?}, path={:?}, size={} / 期望 {}）：回退原百度播放",
+                                                fe.id, fe.path, fe.size, ent.size
+                                            );
+                                        } else {
+                                            used_flash = true;
+                                            play_drive = gdrive.clone();
+                                            play_drive_id = gid;
+                                            play_path = fe.path.clone();
+                                            play_label = format!("{} · 光鸭秒传", label_for_task);
+                                            wp_core::log_info!(
+                                                "播放器",
+                                                "秒传预检命中：{}（{} B，MD5 {}…）→ 改播光鸭副本 {}（0 字节）",
+                                                ent.name,
+                                                ent.size,
+                                                &md5[..8],
+                                                fe.path
+                                            );
+                                        }
+                                    }
+                                    Ok(Ok(None)) => wp_core::log_debug!(
+                                        "播放器",
+                                        "秒传预检未命中（{}）：继续原百度播放",
+                                        ent.name
+                                    ),
+                                    Ok(Err(e)) => wp_core::log_warn!(
+                                        "播放器",
+                                        "秒传预检失败（回退原百度播放）：{e}"
+                                    ),
+                                    Err(_) => wp_core::log_warn!(
+                                        "播放器",
+                                        "秒传预检超时（12s，回退原百度播放）：{}",
+                                        ent.name
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let mut result = wp_stream::playback::resolve_playback(
                 &proxy,
-                drive_for_task.clone(),
-                &path_for_task,
+                play_drive.clone(),
+                &play_path,
             )
             .await;
+            if used_flash && result.is_err() {
+                wp_core::log_warn!(
+                    "播放器",
+                    "光鸭秒传副本解析失败，回退原百度播放：{}",
+                    result.as_ref().err().map(|e| e.to_string()).unwrap_or_default()
+                );
+                play_drive = drive_for_task.clone();
+                play_drive_id = drive_id_for_task.clone();
+                play_path = path_for_task.clone();
+                play_label = label_for_task.clone();
+                result = wp_stream::playback::resolve_playback(
+                    &proxy,
+                    play_drive.clone(),
+                    &play_path,
+                )
+                .await;
+            }
             // 夸克大文件首次播放可能返回「云端转码中」（21002）：等 ~13s 自动重试一次
             if let Err(err) = &result {
                 let msg = err.to_string();
@@ -1745,17 +1909,17 @@ impl App {
                     tokio::time::sleep(std::time::Duration::from_secs(13)).await;
                     result = wp_stream::playback::resolve_playback(
                         &proxy,
-                        drive_for_task,
-                        &path_for_task,
+                        play_drive.clone(),
+                        &play_path,
                     )
                     .await;
                 }
             }
             Event::RemotePlayResolved {
                 seq,
-                drive: drive_id_for_task,
-                path: path_for_task,
-                label: label_for_task,
+                drive: play_drive_id,
+                path: play_path,
+                label: play_label,
                 size: 0,
                 resume_at,
                 result,
@@ -1777,6 +1941,12 @@ impl App {
         if seq != self.remote_seq {
             return; // 过期请求
         }
+        let flash_hit = label.ends_with(" · 光鸭秒传");
+        let flash_on = self.cfg.download.flash_precheck;
+        let src_is_baidu = self
+            .slot_by_id(&drive)
+            .map(|s| s.kind() == DriveKind::Baidu)
+            .unwrap_or(false);
         match result {
             Ok(playback) => {
                 let display = playback.display().to_string();
@@ -1786,6 +1956,19 @@ impl App {
                 } else {
                     label
                 };
+                if flash_hit && flash_on {
+                    let orig = label
+                        .strip_suffix(" · 光鸭秒传")
+                        .unwrap_or(label.as_str())
+                        .to_string();
+                    self.player
+                        .flash
+                        .record_hit(orig, path.clone(), String::new(), network.size);
+                } else if flash_on && src_is_baidu {
+                    self.player
+                        .flash
+                        .record_miss("未命中（或文件<16MiB/光鸭不可用）");
+                }
                 wp_core::log_info!(
                     "播放器",
                     "网盘播放源就绪：{label}（{}，{}，播放地址 {}）",
@@ -1829,6 +2012,11 @@ impl App {
                 let readable = readable_playback_error(&err.to_string());
                 wp_core::log_error!("播放器", "网盘播放源解析失败 {path}：{readable}");
                 self.toast(ToastKind::Error, format!("无法播放网盘文件：{readable}"));
+                if flash_on && src_is_baidu {
+                    self.player
+                        .flash
+                        .record_miss("预检未命中或光鸭副本解析失败");
+                }
             }
         }
     }
@@ -3067,6 +3255,27 @@ impl App {
             PlayerAction::ToggleDanmaku => {
                 self.player.danmaku.enabled = !self.player.danmaku.enabled;
             }
+            PlayerAction::SetFlashPrecheck(on) => {
+                self.player.flash.enabled = on;
+                self.player.flash.status = if on {
+                    "已开启：播放 ≥16MiB 的百度视频时将先查光鸭库存；命中则 0 字节导入并改播光鸭副本，未命中/失败回退百度。".into()
+                } else {
+                    "已关闭：视频播放不做秒传预检，走原百度链路。".into()
+                };
+                if self.cfg.download.flash_precheck != on {
+                    self.cfg.download.flash_precheck = on;
+                    self.save_config();
+                    wp_core::log_info!("播放器", "秒传加速开关：{}", if on { "开" } else { "关" });
+                    self.toast(
+                        ToastKind::Info,
+                        if on {
+                            "已开启视频播放秒传加速（百度→光鸭，实验）"
+                        } else {
+                            "已关闭视频播放秒传加速"
+                        },
+                    );
+                }
+            }
             PlayerAction::Screenshot => self.player_screenshot(),
             PlayerAction::OpenLocalFile => self.open_local_media_picker(),
             PlayerAction::OpenSelectedRemote => self.open_selected_media(),
@@ -3904,6 +4113,10 @@ fn independent_header_ui(
                 actions.push(PlayerAction::SwitchPanel(PlayerPanel::Ai));
                 ui.close();
             }
+            if ui.button("⚡ 秒传加速面板").clicked() {
+                actions.push(PlayerAction::SwitchPanel(PlayerPanel::Flash));
+                ui.close();
+            }
             ui.separator();
             if ui.button("📂 选择外挂字幕文件…").clicked() {
                 actions.push(PlayerAction::PickSubtitleFile);
@@ -4469,7 +4682,8 @@ fn show_controls(player: &PlayerUi, ui: &mut Ui, t: &Theme, actions: &mut Vec<Pl
                         let next = match player.panel {
                             PlayerPanel::Subtitles => PlayerPanel::Danmaku,
                             PlayerPanel::Danmaku => PlayerPanel::Ai,
-                            PlayerPanel::Ai => PlayerPanel::Subtitles,
+                            PlayerPanel::Ai => PlayerPanel::Flash,
+                            PlayerPanel::Flash => PlayerPanel::Subtitles,
                         };
                         actions.push(PlayerAction::SwitchPanel(next));
                     }
@@ -4725,17 +4939,17 @@ fn show_status_line(player: &PlayerUi, ui: &mut Ui, t: &Theme, actions: &mut Vec
 }
 
 fn show_side_panel(player: &mut PlayerUi, ui: &mut Ui, t: &Theme, actions: &mut Vec<PlayerAction>) {
-    ui.horizontal(|ui| {
+    // 窄面板（1200×700 / 独立窗 960）下四个标签 + ✕ 不能横向溢出：改为自动折行；
+    // 标签不再追加“ · 关”（状态由面板/底栏显示），✕ 始终随行可点，避免被窗口右缘裁掉。
+    ui.horizontal_wrapped(|ui| {
         for tab in [
             PlayerPanel::Subtitles,
             PlayerPanel::Danmaku,
             PlayerPanel::Ai,
+            PlayerPanel::Flash,
         ] {
             let selected = player.panel == tab;
-            let mut label = format!("{} {}", tab.icon(), tab.label());
-            if tab == PlayerPanel::Ai && !player.ai.enabled {
-                label.push_str(" · 关");
-            }
+            let label = format!("{} {}", tab.icon(), tab.label());
             if ui
                 .selectable_label(selected, label)
                 .clicked()
@@ -4743,14 +4957,12 @@ fn show_side_panel(player: &mut PlayerUi, ui: &mut Ui, t: &Theme, actions: &mut 
                 player.panel = tab;
             }
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::tool_button(ui, t, "✕", true)
-                .on_hover_text("隐藏右侧面板（P；全屏下也可移到屏幕右侧边缘中部临时显示）")
-                .clicked()
-            {
-                actions.push(PlayerAction::ToggleSidePanel);
-            }
-        });
+        if widgets::tool_button(ui, t, "✕", true)
+            .on_hover_text("隐藏右侧面板（P；全屏下也可移到屏幕右侧边缘中部临时显示）")
+            .clicked()
+        {
+            actions.push(PlayerAction::ToggleSidePanel);
+        }
     });
     ui.add_space(4.0);
     egui::ScrollArea::vertical()
@@ -4760,6 +4972,7 @@ fn show_side_panel(player: &mut PlayerUi, ui: &mut Ui, t: &Theme, actions: &mut 
             PlayerPanel::Subtitles => subtitle_panel::show(player, t, ui, actions),
             PlayerPanel::Danmaku => danmaku_panel::show(player, t, ui, actions),
             PlayerPanel::Ai => ai_panel::show(player, t, ui, actions),
+            PlayerPanel::Flash => flash_panel::show(player, t, ui, actions),
         });
 }
 
@@ -5145,6 +5358,8 @@ mod tests {
     fn panel_labels_and_cyclic_switch() {
         assert_eq!(PlayerPanel::Subtitles.label(), "字幕");
         assert_eq!(PlayerPanel::Ai.icon(), "🤖");
+        assert_eq!(PlayerPanel::Flash.label(), "秒传");
+        assert_eq!(PlayerPanel::Flash.icon(), "⚡");
     }
 
     #[test]

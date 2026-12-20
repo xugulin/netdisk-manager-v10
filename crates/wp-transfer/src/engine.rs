@@ -26,6 +26,60 @@ use crate::{EngineOptions, UploadGuardHook};
 const SAVE_THROTTLE: Duration = Duration::from_secs(1);
 /// 退避上限（毫秒）。
 const MAX_BACKOFF_MS: u64 = 60_000;
+/// 秒传预检最小文件大小（小于此值秒传收益低、且避免琐碎 API 调用）。
+const FLASH_PRECHECK_MIN_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 从源条目原始响应里取真实 32 位 MD5（百度 filemetas 的 `md5` 实测为真实 MD5）。
+fn source_entry_md5(entry: &RemoteEntry) -> Option<String> {
+    let raw = entry.raw.as_ref()?;
+    for key in ["md5", "server_md5", "content_md5", "file_md5"] {
+        if let Some(s) = raw.get(key).and_then(|v| v.as_str()) {
+            let s = s.trim();
+            if s.len() == 32
+                && s.chars().all(|c| c.is_ascii_hexdigit())
+                && !s.bytes().all(|b| b == b'0')
+            {
+                return Some(s.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+/// 秒传预检（跨盘）：30s 总超时 + 取消检查 + 条目/实际 stat 双重校验；任何异常返回 Err 由调用方回退。
+async fn flash_cross_attempt(
+    dst: &dyn Drive,
+    name: &str,
+    total: u64,
+    md5: &str,
+    dest_dir: &str,
+) -> std::result::Result<Option<RemoteEntry>, String> {
+    let res = tokio::time::timeout(
+        Duration::from_secs(30),
+        dst.try_flash_import_md5(name, total, md5, dest_dir),
+    )
+    .await
+    .map_err(|_| "预检超时（30s）".to_string())?
+    .map_err(|e| e.to_string())?;
+    let Some(fe) = res else {
+        return Ok(None);
+    };
+    if fe.id.trim().is_empty() || fe.path.trim().is_empty() || fe.size != total {
+        return Err(format!(
+            "秒传返回条目不完整/大小不符（id={:?}, path={:?}, size={} / 期望 {}）",
+            fe.id, fe.path, fe.size, total
+        ));
+    }
+    match tokio::time::timeout(Duration::from_secs(10), dst.stat(&fe.path)).await {
+        Ok(Ok(se)) if !se.is_dir && se.size == total => Ok(Some(fe)),
+        Ok(Ok(se)) => Err(format!(
+            "秒传后目标 stat 校验失败（path={}，size={} / 期望 {}）",
+            fe.path, se.size, total
+        )),
+        Ok(Err(e)) => Err(format!("秒传后目标 stat 失败：{e}")),
+        Err(_) => Err("秒传后目标 stat 超时（10s）".to_string()),
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -2068,6 +2122,55 @@ async fn cross_copy_once(
             .map(|m| m.is_file() && m.len() == total)
             .unwrap_or(false);
     let mut have_local = already;
+    // task-31（实验，默认关）：秒传预检 —— 仅用源文件真实 MD5+size 询问目标盘库存；
+    // 命中则 0 字节导入并跳过下载/上传；未命中/失败/超时一律回退普通传输，不影响主链路。
+    // 只允许自有/授权内容；不伪造 MD5，不绕过会员/风控；目标盘不支持时默认返回 None。
+    if !already
+        && ctx.download.flash_precheck
+        && ctx.src_kind == DriveKind::Baidu
+        && total >= FLASH_PRECHECK_MIN_BYTES
+    {
+        if let Some(md5) = source_entry_md5(&entry) {
+            let target_name = rename_to.unwrap_or(&ctx.file_name);
+            match flash_cross_attempt(dst.as_ref(), target_name, total, &md5, &ctx.dst_dir).await {
+                Ok(Some(fe)) => {
+                    if ctx.control.is_stopped() {
+                        return Err(ExecError::Canceled);
+                    }
+                    wp_core::log_info!(
+                        "传输",
+                        "秒传预检命中：{}（{} B，MD5 {}…）→ 0 字节导入目标盘，跳过下载+上传",
+                        fe.name,
+                        fe.size,
+                        &md5[..8]
+                    );
+                    inner.set_note(
+                        &ctx.id,
+                        generation,
+                        format!(
+                            "秒传命中（0 字节导入）：{}；MD5 {}…；未经过百度下载/上传",
+                            fe.name,
+                            &md5[..8]
+                        ),
+                    );
+                    let done = fe.size;
+                    return Ok(ExecOutcome {
+                        remote_name: Some(if fe.name.is_empty() { target_name.to_string() } else { fe.name.clone() }),
+                        total: Some(done),
+                        done,
+                    });
+                }
+                Ok(None) => {
+                    wp_core::log_debug!("传输", "秒传预检未命中（{}，{} B）：继续普通下载+上传", ctx.file_name, total);
+                }
+                Err(e) => {
+                    wp_core::log_warn!("传输", "秒传预检失败/校验未过（回退普通传输）：{e}");
+                }
+            }
+        } else {
+            wp_core::log_debug!("传输", "秒传预检跳过：源条目没有真实 32 位 MD5（{}）", ctx.file_name);
+        }
+    }
     if already {
         inner.set_half_progress(&ctx.id, generation, total);
     } else {

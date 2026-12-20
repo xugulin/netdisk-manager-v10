@@ -596,13 +596,42 @@ impl QuarkDrive {
 
         // ② 提交哈希。
         report(&mut progress, total * 12 / 100, total)?;
-        let _ = self
+        let hash_resp = self
             .api
             .post(
                 "file/update/hash",
                 json!({"task_id": &task_id, "md5": &hash.md5, "sha1": &hash.sha1}),
             )
             .await?;
+        // task-31（flash-multi 研究发现 A）：夸克在 `update/hash` 才返回最终秒传判定；
+        // `data.finish=true` 时直接 `file/upload/finish`（0 字节秒传），不再走 OSS 分片。
+        // 旧代码把该响应 `let _ =` 丢弃，导致命中时白传整文件。
+        if as_bool(data_of(&hash_resp).get("finish")) == Some(true) {
+            report(&mut progress, total * 97 / 100, total)?;
+            let finish = self
+                .api
+                .post(
+                    "file/upload/finish",
+                    json!({"task_id": &task_id, "obj_key": &obj_key}),
+                )
+                .await?;
+            let fid = as_str(data_of(&finish).get("fid")).unwrap_or_default();
+            report(&mut progress, total, total)?;
+            self.invalidate_cache();
+            if fid.is_empty() {
+                return Err(Error::other(format!(
+                    "秒传命中但完成未返回 fid：{}",
+                    compact_json(&finish)
+                )));
+            }
+            wp_core::log_info!(
+                "夸克",
+                "秒传命中（update/hash finish=true），跳过 OSS 上传：{file_name} fid={fid}"
+            );
+            return Ok(self
+                .finish_uploaded_file(&file_name, &target_path, &fid, total)
+                .await);
+        }
 
         // ③ 分片授权 + OSS PUT（可配置并发；默认 3，避免风控）。
         report(&mut progress, total * 15 / 100, total)?;

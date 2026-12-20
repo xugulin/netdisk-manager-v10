@@ -154,6 +154,10 @@ pub struct DownloadConfig {
     /// 合法镜像/WebSeed 列表（每行一个 URL；仅使用你有权分发的来源）。
     #[serde(default)]
     pub mirror_urls: Vec<String>,
+    /// 秒传预检（实验，默认关）：跨盘到光鸭时先用源文件真实 MD5（如百度元数据 md5）询问光鸭库存；
+    /// 命中(156)则 0 字节导入，未命中清理令牌并回退普通下载+上传。仅自有/授权内容。
+    #[serde(default)]
+    pub flash_precheck: bool,
 }
 
 fn default_aria2_enabled() -> bool {
@@ -208,6 +212,7 @@ impl Default for DownloadConfig {
             bt_python: String::new(),
             ipfs_gateway: default_ipfs_gateway(),
             mirror_urls: Vec::new(),
+            flash_precheck: false,
         }
     }
 }

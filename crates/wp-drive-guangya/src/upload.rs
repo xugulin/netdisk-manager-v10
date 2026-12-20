@@ -801,6 +801,84 @@ async fn abort_multipart(
 
 // ==================== 任务轮询 ====================
 
+/// 秒传预检（task-31，实验）：只传真实 MD5 + size + 文件名，不读取/上传本地文件。
+///
+/// - `code=156` / `msg=上传已完成` → 光鸭库存命中，等待 `get_info_by_task_id` 返回文件条目（0 字节导入）；
+/// - 其它情况（未命中/普通上传令牌）→ best-effort 调 `delete_upload_task` 清理令牌，返回 `Ok(None)`；
+/// - 网络/业务错误由调用方 catch 后回退普通下载+上传。
+/// 只允许自有/授权内容；不得伪造 MD5 或借此绕过会员/风控。
+pub(crate) async fn try_flash_import_md5(
+    drive: &GuangyaDrive,
+    name: &str,
+    size: u64,
+    md5: &str,
+    dest_dir: &str,
+) -> Result<Option<RemoteEntry>> {
+    let md5 = md5.trim().to_ascii_lowercase();
+    if size == 0 || md5.len() != 32 || !md5.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let dir_path = norm_path(dest_dir);
+    let dir_entry = match files::resolve_dir(drive, &dir_path).await {
+        Ok(e) => e,
+        Err(e) if e.kind() == wp_core::error::ErrorKind::NotFound => {
+            files::ensure_dir(drive, &dir_path).await?
+        }
+        Err(e) => return Err(e),
+    };
+    let file_name = sanitize_file_name(name);
+    if file_name.trim().is_empty() {
+        return Ok(None);
+    }
+    let body = json!({
+        "capacity": 30,
+        "name": file_name,
+        "res": { "fileSize": size, "md5": md5 },
+        "parentId": dir_entry.id,
+    });
+    let token_value = drive
+        .api_post("/userres/v2/get_res_center_token", body, &[156])
+        .await?;
+    let code = token_value.get("code").and_then(as_i64).unwrap_or(0);
+    let msg = token_value
+        .get("msg")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let token = UploadToken::from_data(data_or_self(&token_value));
+    if token.task_id.trim().is_empty() {
+        wp_core::log_debug!("光鸭", "秒传预检响应缺少 taskId：{}", snippet(&token_value.to_string(), 200));
+        return Ok(None);
+    }
+    if code == 156 || msg == "上传已完成" {
+        let mut noop: ProgressFn = Box::new(|_, _| true);
+        let info = wait_task(drive, &token.task_id, size, &mut noop).await?;
+        let entry = entry_from_upload_info(&info, &dir_path, &file_name, size);
+        wp_core::log_info!(
+            "光鸭",
+            "秒传预检命中：{}（{} B，md5 {}…）→ 0 字节导入",
+            file_name,
+            size,
+            &md5[..8]
+        );
+        return Ok(Some(entry));
+    }
+    // 未命中：尽力清理本次预检产生的上传任务令牌，避免遗留垃圾任务。
+    match drive
+        .api_post(
+            "/userres/v1/file/delete_upload_task",
+            json!({ "taskIds": [token.task_id.clone()] }),
+            &[],
+        )
+        .await
+    {
+        Ok(_) => wp_core::log_debug!("光鸭", "秒传未命中：已清理预检 taskId {}", token.task_id),
+        Err(e) => wp_core::log_debug!("光鸭", "秒传未命中：清理 taskId {} 失败（忽略）：{e}", token.task_id),
+    }
+    wp_core::log_info!("光鸭", "秒传预检未命中（{}，{} B）：回退普通下载+上传", file_name, size);
+    Ok(None)
+}
+
 async fn wait_task(
     drive: &GuangyaDrive,
     task_id: &str,

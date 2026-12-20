@@ -773,6 +773,7 @@ pub struct SettingsDraft {
     pub bt_python: String,
     pub ipfs_gateway: String,
     pub mirror_urls_text: String,
+    pub flash_precheck: bool,
     pub theme: String,
     pub font_path: String,
     pub download_dir: String,
@@ -918,6 +919,8 @@ impl App {
         // **不会**再把用户点开的网盘/本地视频悄悄替换成 MockEngine 演示画面。
         // WP_PLAYER_ENGINE=mock 可强制 Mock（无 libmpv 环境/CI 截图）。
         player.init_real_engine(cc.get_proc_address.clone(), cc.egui_ctx.clone());
+        // 秒传加速面板/开关镜像：启动时从持久化配置同步，避免“配置已开但面板显示关”。
+        player.flash.enabled = cfg.download.flash_precheck;
         match &player.real_engine_error {
             Some(err) => wp_core::log_error!(
                 "播放器",
@@ -2256,6 +2259,16 @@ impl App {
         self.cfg.download.bt_seed_time_min = d.bt_seed_time_min.min(24 * 60);
         self.cfg.download.bt_python = d.bt_python.trim().to_string();
         self.cfg.download.ipfs_gateway = d.ipfs_gateway.trim().to_string();
+        let flash_was = self.cfg.download.flash_precheck;
+        self.cfg.download.flash_precheck = d.flash_precheck;
+        self.player.flash.enabled = d.flash_precheck;
+        if flash_was != d.flash_precheck {
+            self.player.flash.status = if d.flash_precheck {
+                "已开启：播放 ≥16MiB 百度视频时先查光鸭库存；命中则 0 字节导入并改播光鸭；未命中/首次解析失败回退百度。".into()
+            } else {
+                "已关闭：视频播放不做秒传预检，走原百度链路。".into()
+            };
+        }
         self.cfg.download.mirror_urls = d
             .mirror_urls_text
             .lines()
@@ -3017,6 +3030,7 @@ pub fn settings_from_config(cfg: &AppConfig) -> SettingsDraft {
         bt_python: cfg.download.bt_python.clone(),
         ipfs_gateway: cfg.download.ipfs_gateway.clone(),
         mirror_urls_text: cfg.download.mirror_urls.join("\n"),
+        flash_precheck: cfg.download.flash_precheck,
         theme: cfg.ui.theme.clone(),
         font_path: cfg.ui.font_path.clone(),
         download_dir: cfg.download_dir.clone(),
