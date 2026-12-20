@@ -240,6 +240,8 @@ pub struct ProxyDiag {
     pub restarts: u32,
     /// 弱网自适应已触发（预读窗口自动下调）。
     pub weak_network: bool,
+    /// 本会话平均上游下载带宽（bit/s；用于「带宽不足」判定）。
+    pub bitrate_bps: f64,
     /// 上游权限类 4xx 连续失败 → 会话熔断（admin 已停止预读，后续 GET 直接 502）。
     pub fatal: bool,
     /// 熔断可读原因（未熔断为空串）。
@@ -480,6 +482,8 @@ pub struct PlayerUi {
     pub fatal_hint: Option<(String, u64)>,
     /// HLS 带宽不足提示（启发式：连续 `Buffering(0<pct<100)` >8s；仅 HLS 直连）
     pub hls_bandwidth_hint: bool,
+    /// 代理流带宽不足提示（实测下载速率明显低于文件码率，持续缓冲/打开超时）
+    pub proxy_bandwidth_hint: bool,
     /// 连续「部分缓冲」事件起点（`PlayerEvent::Buffering` 的 0<pct<100 期间）
     buffering_event_since: Option<Instant>,
     /// 最近一次 seek 时间（去抖：seek 后 3s 内不判带宽不足）
@@ -535,6 +539,7 @@ impl PlayerUi {
             proxy_diag: None,
             fatal_hint: None,
             hls_bandwidth_hint: false,
+            proxy_bandwidth_hint: false,
             buffering_event_since: None,
             last_seek_at: None,
             last_progress_at: None,
@@ -672,6 +677,7 @@ impl PlayerUi {
         self.first_frame = false;
         // 切换媒体：重置 HLS 提示计时（8s 缓冲 / 10s 跳转超时）
         self.hls_bandwidth_hint = false;
+        self.proxy_bandwidth_hint = false;
         self.hls_timeout_hint = false;
         self.buffering_event_since = None;
         self.last_seek_at = None;
@@ -797,6 +803,7 @@ impl PlayerUi {
         self.proxy_diag = None;
         self.fatal_hint = None;
         self.hls_bandwidth_hint = false;
+        self.proxy_bandwidth_hint = false;
         self.buffering_event_since = None;
         self.last_seek_at = None;
         self.last_progress_at = None;
@@ -875,6 +882,7 @@ impl PlayerUi {
         self.last_progress_at = Some(Instant::now());
         self.buffering_event_since = None;
         self.hls_bandwidth_hint = false;
+        self.proxy_bandwidth_hint = false;
         self.hls_timeout_hint = false;
         self.send(PlayerCommand::SeekAbsolute(target));
     }
@@ -923,21 +931,83 @@ impl PlayerUi {
     /// 每帧评估 HLS 提示（8s 连续缓冲 / 10s 跳转超时；两者互斥，缓冲提示优先）。
     pub fn update_hls_bandwidth_hint(&mut self) {
         let is_hls = self.network.as_ref().is_some_and(|n| n.is_hls());
+        let is_proxy = self.network.as_ref().is_some_and(|n| !n.is_hls());
         let now = Instant::now();
-        let buffering_due =
-            hls_bandwidth_hint_due(is_hls, self.buffering_event_since, self.last_seek_at, now);
+        let buffering_hold = self
+            .buffering_event_since
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(8))
+            && self
+                .last_seek_at
+                .map_or(true, |t| now.saturating_duration_since(t) >= Duration::from_secs(3));
+        let buffering_due = is_hls && buffering_hold;
         // 劣化网络下 HLS seek 可能长时间停在 Opening/Seeking 且无 0<pct<100 事件：
         // 用「距最近播放进展 >10s」兜底；两种提示互斥（缓冲提示优先）。
+        let timeout_hold =
+            hls_timeout_hint_due(true, self.last_progress_at, self.snapshot.state, now);
         let timeout_due = !buffering_due
-            && hls_timeout_hint_due(is_hls, self.last_progress_at, self.snapshot.state, now);
+            && is_hls
+            && timeout_hold;
+        // 代理流：用上游实测平均带宽对比「文件大小 / 时长」得到的视频码率。
+        // 百度非会员 CDN 常只有 0.1–0.3MB/s；持续缓冲或打开超时且实测明显低于码率时
+        // 明确告诉用户是带宽不足，而不是解码/播放器卡死。
+        let content_bps = match (&self.network, self.duration) {
+            (Some(n), d) if n.size > 0 && d > 1.0 => n.size as f64 * 8.0 / d,
+            _ => 0.0,
+        };
+        let measured_bps = self
+            .proxy_diag
+            .as_ref()
+            .map(|d| d.bitrate_bps)
+            .unwrap_or(0.0);
+        let low_rate = measured_bps > 0.0 && measured_bps < content_bps * 1.15;
+        let proxy_bw_due = is_proxy
+            && content_bps > 0.0
+            && ((low_rate && (buffering_hold || timeout_hold))
+                // 打开 >10s 仍没有下载到任何字节：上游链路极慢/卡住，也给出提示。
+                || (timeout_hold && measured_bps == 0.0));
         if buffering_due && !self.hls_bandwidth_hint {
             wp_core::log_info!("播放器", "HLS 带宽不足提示出现（连续缓冲 >8s，启发式）");
         }
         if timeout_due && !self.hls_timeout_hint {
             wp_core::log_info!("播放器", "HLS 跳转/缓冲超时提示出现（>10s 无播放进展）");
         }
+        if proxy_bw_due && !self.proxy_bandwidth_hint {
+            wp_core::log_info!(
+                "播放器",
+                "网盘带宽不足提示出现：实测约 {:.2} Mbps，视频码率约 {:.2} Mbps（持续缓冲/打开较慢）",
+                measured_bps / 1e6,
+                content_bps / 1e6
+            );
+        }
         self.hls_bandwidth_hint = buffering_due;
         self.hls_timeout_hint = timeout_due;
+        self.proxy_bandwidth_hint = proxy_bw_due;
+    }
+
+    /// 代理流带宽不足提示文案（实测 Mbps / 视频码率 Mbps）。
+    pub fn proxy_bandwidth_text(&self) -> Option<String> {
+        let n = self.network.as_ref()?;
+        let content = if self.duration > 1.0 && n.size > 0 {
+            n.size as f64 * 8.0 / self.duration / 1e6
+        } else {
+            0.0
+        };
+        let measured = self
+            .proxy_diag
+            .as_ref()
+            .map(|d| d.bitrate_bps / 1e6)
+            .unwrap_or(0.0);
+        if content > 0.0 && measured > 0.0 {
+            Some(format!(
+                "⚠ 网盘带宽不足：实测约 {measured:.1} Mbps，视频码率约 {content:.1} Mbps，正在缓冲…"
+            ))
+        } else if content > 0.0 {
+            Some(format!(
+                "⚠ 打开很慢：上游尚未返回数据/带宽极低，视频码率约 {content:.1} Mbps…"
+            ))
+        } else {
+            Some("⚠ 网盘带宽不足，正在缓冲…".into())
+        }
     }
 
     pub fn set_volume(&mut self, volume: f64) {
@@ -3880,6 +3950,7 @@ fn show_status_line(player: &PlayerUi, ui: &mut Ui, t: &Theme, actions: &mut Vec
     // 正常播放时不显示调试状态行（链路/缓存/硬解/丢帧/缓冲/分辨率/轨道/帧数等）。
     // 只有出现真正的告警/错误（HLS 带宽不足、链路熔断、播放错误）才显示必要提示与重试按钮。
     let has_alert = player.hls_bandwidth_hint
+        || player.proxy_bandwidth_hint
         || player.hls_timeout_hint
         || player.error.is_some()
         || player.fatal_hint.is_some()
@@ -3917,6 +3988,19 @@ fn show_status_line(player: &PlayerUi, ui: &mut Ui, t: &Theme, actions: &mut Vec
                  夸克 HLS 真机样例内容码率 14.07Mbps（docs/PLAYER_PERF.md §8.1）。\n\
                  恢复播放后提示自动消失；若持续出现请检查网络或换源。",
             );
+        } else if player.proxy_bandwidth_hint {
+            let txt = player
+                .proxy_bandwidth_text()
+                .unwrap_or_else(|| "⚠ 网盘带宽不足，正在缓冲…".into());
+            ui.label(RichText::new(txt).size(10.5).color(t.warning))
+                .on_hover_text(
+                    "代理流实测平均下载带宽明显低于视频内容码率（稳定播放约需 ≥1.15× 码率），\n\
+                     所以会打开很慢、频繁缓冲。常见原因：百度网盘非会员直链被 CDN 限速\n\
+                     （实测单连接仅 0.1–0.2MB/s，多连接约 0.2–0.3MB/s；大码率视频无法实时播放）。\n\
+                     建议：① 重新登录百度（完整会话）或使用会员账号；② 选择码率更低的文件；\n\
+                     ③ 暂停等待缓冲；④ 用传输/下载保存到本地后播放。\n\
+                     实测：本机百度 809MB/39s 视频码率约 166Mbps，远高于 0.2MB/s（≈1.6Mbps）带宽。",
+                );
         }
         ui.separator();
         let hwdec = player.snapshot.hwdec.clone().unwrap_or_else(|| {
@@ -4291,6 +4375,51 @@ mod tests {
         proxy.buffering_event_since = Some(Instant::now() - Duration::from_secs(9));
         proxy.update_hls_bandwidth_hint();
         assert!(!proxy.hls_bandwidth_hint);
+    }
+
+    #[test]
+    fn proxy_bandwidth_hint_rules() {
+        let mut ui = fresh_ui();
+        // 代理流：809MB / 39.3s ≈ 165Mbps，但实测仅 1Mbps → 带宽不足提示
+        ui.network = Some(PlayerNetwork {
+            mode: "代理流".into(),
+            size: 809_286_568,
+        });
+        ui.duration = 39.3;
+        ui.proxy_diag = Some(ProxyDiag {
+            bitrate_bps: 1_000_000.0,
+            ..Default::default()
+        });
+        ui.buffering_event_since = Some(Instant::now() - Duration::from_secs(9));
+        ui.update_hls_bandwidth_hint();
+        assert!(ui.proxy_bandwidth_hint);
+        assert!(!ui.hls_bandwidth_hint);
+        assert!(ui.proxy_bandwidth_text().unwrap().contains("Mbps"));
+
+        // 实测带宽 20Mbps 足够播放 8Mbps 视频 → 不提示
+        ui.duration = 100.0;
+        ui.network = Some(PlayerNetwork {
+            mode: "代理流".into(),
+            size: 100_000_000,
+        });
+        ui.proxy_diag = Some(ProxyDiag {
+            bitrate_bps: 20_000_000.0,
+            ..Default::default()
+        });
+        ui.update_hls_bandwidth_hint();
+        assert!(!ui.proxy_bandwidth_hint);
+
+        // 非代理（HLS）不会误触发代理流提示
+        ui.network = Some(PlayerNetwork {
+            mode: "HLS 直连".into(),
+            size: 809_286_568,
+        });
+        ui.proxy_diag = Some(ProxyDiag {
+            bitrate_bps: 1_000_000.0,
+            ..Default::default()
+        });
+        ui.update_hls_bandwidth_hint();
+        assert!(!ui.proxy_bandwidth_hint);
     }
 
     #[test]

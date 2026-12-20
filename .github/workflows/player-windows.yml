@@ -77,6 +77,7 @@ jobs:
             mingw-w64-ucrt-x86_64-libass
             mingw-w64-ucrt-x86_64-libplacebo
             mingw-w64-ucrt-x86_64-libbluray
+            mingw-w64-ucrt-x86_64-openssl
 
       # runner 镜像里可能另有旧的 C:\msys64；setup-msys2 实际装到别处。
       # 若 PowerShell 构建脚本写死 C:\msys64，就会用另一套与 action 安装不同步的工具链
@@ -96,9 +97,9 @@ jobs:
           # 构建目录一旦含中文（如「出/构建缓存」），MinGW gcc 读不到测试文件，
           # 所有编译探测返回 NO、find_library('avrt') 失败（CI 实测踩坑）。
           path: build/windows-media-stack
-          key: media-stack-win64-${{ env.MPV_VERSION }}-${{ env.FFMPEG_VERSION }}-ascii1
+          key: media-stack-win64-${{ env.MPV_VERSION }}-${{ env.FFMPEG_VERSION }}-ascii2-tls1
           restore-keys: |
-            media-stack-win64-${{ env.MPV_VERSION }}-${{ env.FFMPEG_VERSION }}-ascii1-
+            media-stack-win64-${{ env.MPV_VERSION }}-${{ env.FFMPEG_VERSION }}-ascii2-tls1-
 
       - name: 预检 MSYS2 工具链 / avrt / meson（快速失败，避免白跑 30 分钟）
         shell: pwsh

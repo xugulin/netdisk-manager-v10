@@ -168,7 +168,10 @@ else
     --disable-gpl --disable-nonfree --disable-version3 \
     --disable-doc --disable-debug --disable-programs \
     --enable-shared --disable-static \
-    --disable-autodetect
+    --disable-autodetect \
+    --enable-network --enable-openssl \
+    --enable-protocol=http --enable-protocol=https --enable-protocol=tls \
+    --enable-demuxer=hls
   make -j__JOBS__
   make install
 fi

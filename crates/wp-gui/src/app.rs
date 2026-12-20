@@ -2956,6 +2956,7 @@ impl eframe::App for App {
                     errors: stats.errors as u32,
                     restarts: stats.upstream_restarts as u32,
                     weak_network: stats.weak_network,
+                    bitrate_bps: stats.bitrate_bps,
                     fatal: stats.fatal,
                     fatal_reason: stats.fatal_reason.clone(),
                     consecutive_failures: stats.consecutive_failures,

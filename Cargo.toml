@@ -21,7 +21,7 @@ members = [
 default-members = ["crates/wp-gui", "crates/wp-cli"]
 
 [workspace.package]
-version = "1.0.4"
+version = "1.0.5"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
