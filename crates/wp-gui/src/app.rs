@@ -345,6 +345,12 @@ pub enum Event {
         resume_at: f64,
         result: Result<wp_stream::PlaybackSource, wp_core::Error>,
     },
+    /// AI 生成字幕后台任务完成（Ok=生成的 SRT 路径；Err=可读原因）
+    AiSubtitleDone {
+        result: std::result::Result<String, String>,
+    },
+    /// AI 生成字幕阶段进展（抽音轨完成/开始识别等）
+    AiSubtitleStage(String),
 }
 
 /// 共享守卫钩子（传输引擎上传前调用）。
@@ -686,6 +692,8 @@ pub struct App {
     pub stream_proxy: Arc<wp_stream::StreamProxy>,
     /// 当前代理流 token（切换媒体/播放结束时 close）
     pub stream_token: Option<String>,
+    /// 独立播放窗口（第二 viewport；共享同一播放器/渲染桥）
+    pub player_window: Option<crate::pages::player::PlayerWindowState>,
     /// 当前网盘播放目标（链接过期时重新取链续播用）
     pub remote_target: Option<crate::pages::player::RemotePlayTarget>,
     /// 播放源解析请求序号（防旧请求覆盖新请求）
@@ -742,6 +750,9 @@ pub struct SettingsDraft {
     pub segments: usize,
     pub segment_threshold_mb: u64,
     pub resume: bool,
+    pub aria2: bool,
+    pub aria2_connections: usize,
+    pub aria2_path: String,
     pub theme: String,
     pub font_path: String,
     pub download_dir: String,
@@ -871,14 +882,29 @@ impl App {
         };
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         let mut player = crate::pages::player::PlayerUi::new(event_tx.clone());
-        // 真实 libmpv 引擎 + Mode A 渲染桥：启动时尝试一次；失败回退演示引擎并在状态行提示。
+        // 真实 libmpv 引擎 + Mode A 渲染桥：启动时尝试一次；失败时记录原因并明确提示，
+        // **不会**再把用户点开的网盘/本地视频悄悄替换成 MockEngine 演示画面。
         // WP_PLAYER_ENGINE=mock 可强制 Mock（无 libmpv 环境/CI 截图）。
         player.init_real_engine(cc.get_proc_address.clone(), cc.egui_ctx.clone());
+        match &player.real_engine_error {
+            Some(err) => wp_core::log_error!(
+                "播放器",
+                "真实播放引擎不可用（不会回退演示画面）：{err}"
+            ),
+            None => wp_core::log_info!(
+                "播放器",
+                "真实播放引擎已就绪（libmpv + Mode A 渲染桥）"
+            ),
+        }
         // 网盘流代理：懒启动（首次解析网盘播放源时才监听本地端口）；缓存目录 数据/播放器/缓存/stream
         let stream_cache = paths.root.join("播放器").join("缓存").join("stream");
         let _ = std::fs::create_dir_all(&stream_cache);
         let stream_proxy = Arc::new(wp_stream::StreamProxy::new(wp_stream::StreamConfig {
             cache_dir: stream_cache,
+            // 4K60 高码率（本机实测 2.9GB / 21:37 ≈ 18Mbps）在弱网判定后若只预读 32MB 仅约 14s，
+            // 网络一抖动就缓冲卡顿；提高到 64MB（≈28s）给播放器更大的抗抖动余量。
+            // 正常网络仍用默认 128MB；seek 时由 seek_priority 暂停预读、优先目标块。
+            weak_readahead_bytes: 64 * 1024 * 1024,
             ..Default::default()
         }));
         let settings_draft = settings_from_config(&cfg);
@@ -917,6 +943,7 @@ impl App {
             player,
             stream_proxy,
             stream_token: None,
+            player_window: None,
             remote_target: None,
             remote_seq: 0,
             remote_retried: false,
@@ -1069,6 +1096,9 @@ impl App {
                 "验收：注入 HLS 跳转超时提示（WP_DEMO_HLS_TIMEOUT）"
             );
         }
+        // 自动探测本地 ffmpeg / whisper-cli / ggml 模型（只填空字段，不覆盖用户配置）
+        let ai_root = app.paths.root.clone();
+        app.player.ai.autodetect_tools(&ai_root);
         app
     }
 
@@ -2173,6 +2203,9 @@ impl App {
         self.cfg.download.segments = d.segments.clamp(1, 16);
         self.cfg.download.segment_threshold = d.segment_threshold_mb.max(1) * 1024 * 1024;
         self.cfg.download.resume = d.resume;
+        self.cfg.download.aria2 = d.aria2;
+        self.cfg.download.aria2_connections = d.aria2_connections.clamp(1, 16);
+        self.cfg.download.aria2_path = d.aria2_path.clone();
         self.cfg.ui.theme = d.theme.clone();
         self.cfg.ui.font_path = d.font_path.clone();
         self.cfg.download_dir = d.download_dir.clone();
@@ -2848,6 +2881,12 @@ impl App {
                     }
                 }
             }
+            Event::AiSubtitleDone { result } => self.on_ai_subtitle_done(result),
+            Event::AiSubtitleStage(stage) => {
+                if self.player.ai.gen_running {
+                    self.player.ai.gen_status = stage;
+                }
+            }
         }
     }
 }
@@ -2864,6 +2903,9 @@ pub fn settings_from_config(cfg: &AppConfig) -> SettingsDraft {
         segments: cfg.download.segments,
         segment_threshold_mb: cfg.download.segment_threshold / (1024 * 1024),
         resume: cfg.download.resume,
+        aria2: cfg.download.aria2,
+        aria2_connections: cfg.download.aria2_connections,
+        aria2_path: cfg.download.aria2_path.clone(),
         theme: cfg.ui.theme.clone(),
         font_path: cfg.ui.font_path.clone(),
         download_dir: cfg.download_dir.clone(),
@@ -3014,6 +3056,9 @@ impl eframe::App for App {
 
         // 播放器伪全屏：隐藏顶栏/底栏/侧栏（页内 chrome 由 player 页自行隐藏）
         let player_fullscreen = self.page == Page::Player && self.player.fullscreen;
+        // 播放器页可选隐藏左侧应用导航栏（窗口模式）：把更多宽度留给视频
+        let player_hide_left_nav =
+            self.page == Page::Player && !self.player.chrome.left_nav;
 
         if !player_fullscreen {
             // ── 顶栏：网盘导航 + 账号区
@@ -3036,16 +3081,18 @@ impl eframe::App for App {
                 )
                 .show(ui, |ui| self.statusbar(ui));
 
-            // ── 左栏：功能导航
-            egui::Panel::left("sidebar")
-                .exact_size(theme::size::SIDEBAR_W)
-                .resizable(false)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(self.theme.card)
-                        .inner_margin(egui::Margin::symmetric(8, 10)),
-                )
-                .show(ui, |ui| self.sidebar(ui));
+            // ── 左栏：功能导航（播放器页可隐藏；全屏自动隐藏）
+            if !player_hide_left_nav {
+                egui::Panel::left("sidebar")
+                    .exact_size(theme::size::SIDEBAR_W)
+                    .resizable(false)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(self.theme.card)
+                            .inner_margin(egui::Margin::symmetric(8, 10)),
+                    )
+                    .show(ui, |ui| self.sidebar(ui));
+            }
         }
 
         // ── 中央内容
@@ -3072,6 +3119,9 @@ impl eframe::App for App {
         dialogs::show(self, &ctx);
         self.show_file_picker(&ctx);
         self.show_toasts(&ctx);
+
+        // 独立播放窗口（第二 viewport；与主界面共享同一播放器/渲染桥）
+        self.show_independent_player_window(&ctx);
 
         // 开发/验收截图模式
         self.maybe_screenshot(&ctx);

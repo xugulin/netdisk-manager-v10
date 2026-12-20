@@ -54,6 +54,10 @@ fn app_icon() -> std::sync::Arc<eframe::egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    // Windows：必须在 eframe/glutin 创建 GL 上下文之前，把随包「播放器运行时\」
+    // 注册进进程 DLL 搜索路径。libmpv 的依赖 DLL 与 ANGLE 的 libEGL/libGLESv2 都在
+    // 这个子目录里，而 Windows 默认不会搜索它（否则真实引擎加载失败 → 只剩演示画面）。
+    wp_media_mpv::init_runtime_dll_dirs();
     let args: Vec<String> = std::env::args().collect();
     let mut dev = DevOptions::default();
     let mut i = 1;
@@ -195,10 +199,17 @@ fn main() -> eframe::Result<()> {
         .expect("无法创建 tokio runtime");
     let handle = rt.handle().clone();
 
+    // 最小窗口宽度：保证播放器页左侧导航 + 视频区 + 右侧面板同时显示时不被挤压
+    // （此前窗口缩到 960 时右侧面板会被挤出窗口）。独立播放窗口也使用 960 的最小宽度。
+    const MIN_WINDOW_W: f32 = 1200.0;
+    const MIN_WINDOW_H: f32 = 700.0;
     let viewport = eframe::egui::ViewportBuilder::default()
         .with_title(format!("{} v{}", wp_core::APP_NAME, wp_core::APP_VERSION))
-        .with_inner_size([window_size[0].max(960.0), window_size[1].max(600.0)])
-        .with_min_inner_size([960.0, 600.0])
+        .with_inner_size([
+            window_size[0].max(MIN_WINDOW_W),
+            window_size[1].max(MIN_WINDOW_H),
+        ])
+        .with_min_inner_size([MIN_WINDOW_W, MIN_WINDOW_H])
         .with_app_id("wangpan-v10")
         .with_icon(app_icon());
     let options = eframe::NativeOptions {

@@ -13,7 +13,7 @@ use wp_media::PlayerCommand;
 
 /// 弹幕面板状态（跨媒体保留用户偏好）。
 pub struct DanmakuUi {
-    /// 总开关（D 快捷键）。
+    /// 总开关（D 快捷键）。默认关闭（opt-in）：打开媒体不会自动弹幕，需要用户按 D 或勾选开启。
     pub enabled: bool,
     /// 不透明度 0.05~1.0。
     pub opacity: f32,
@@ -38,7 +38,7 @@ pub struct DanmakuUi {
 impl Default for DanmakuUi {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             opacity: 0.85,
             speed: 1.0,
             density: 160,

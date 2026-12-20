@@ -1848,6 +1848,27 @@ async fn download_once(
         resume: ctx.download.resume,
         limit_bps: ctx.transfer.max_speed_bps,
     };
+    // aria2 加速（普通 HTTP 直链；HLS/失败/不可用自动回退内置多段下载器）。
+    // 只对云盘实例启用：本机/演示盘是本地拷贝或内存模拟，不需要外部下载器。
+    if ctx.download.aria2
+        && !matches!(ctx.src_kind, DriveKind::Local | DriveKind::Fake)
+    {
+        match try_aria2_download(inner, ctx, generation, total).await {
+            Ok(Some(done)) => {
+                return Ok(ExecOutcome {
+                    remote_name: None,
+                    total: Some(total.max(done)),
+                    done,
+                });
+            }
+            Ok(None) => { /* 回退内置下载器 */ }
+            Err(ExecError::Canceled) => return Err(ExecError::Canceled),
+            Err(ExecError::Auth(e)) => return Err(ExecError::Auth(e)),
+            Err(ExecError::Failed(e)) => {
+                wp_core::log_warn!("传输", "aria2 加速失败，回退内置下载器：{}", e);
+            }
+        }
+    }
     let progress = make_progress(
         inner,
         &ctx.id,
@@ -1864,6 +1885,72 @@ async fn download_once(
         total: Some(total.max(done)),
         done,
     })
+}
+
+/// 尝试用 aria2c 下载普通 HTTP 直链。返回 `Ok(None)` 表示不可用/不适用/失败（调用方回退）。
+async fn try_aria2_download(
+    inner: &Arc<Inner>,
+    ctx: &RunCtx,
+    generation: u64,
+    total: u64,
+) -> std::result::Result<Option<u64>, ExecError> {
+    let Some(drive) = ctx.src.as_ref() else {
+        return Ok(None);
+    };
+    let link = match drive.direct_link(&ctx.src_path).await {
+        Ok(link) => link,
+        Err(e) => {
+            wp_core::log_debug!("传输", "aria2：取直链失败（回退内置下载）：{e}");
+            return Ok(None);
+        }
+    };
+    if link.is_hls || link.url.trim().is_empty() {
+        return Ok(None);
+    }
+    let tool_dir = ctx
+        .cache_dir
+        .parent()
+        .map(|p| p.join("工具").join("aria2"))
+        .unwrap_or_else(|| ctx.cache_dir.join("工具").join("aria2"));
+    let aria2c = match crate::aria2::ensure_aria2(&tool_dir, &ctx.download.aria2_path).await {
+        Ok(p) => p,
+        Err(e) => {
+            wp_core::log_warn!("传输", "aria2 不可用（回退内置下载器）：{e}");
+            return Ok(None);
+        }
+    };
+    wp_core::log_info!(
+        "传输",
+        "使用 aria2c 加速下载：{}（并发连接 {}）",
+        ctx.file_name,
+        ctx.download.aria2_connections.clamp(1, 16)
+    );
+    let progress = make_progress(
+        inner,
+        &ctx.id,
+        generation,
+        &ctx.control,
+        ProgressMode::Direct,
+    );
+    match crate::aria2::run_aria2_download(
+        &aria2c,
+        &link.url,
+        &link.headers,
+        &ctx.local,
+        total.max(link.size),
+        ctx.download.aria2_connections,
+        ctx.transfer.max_speed_bps,
+        progress,
+    )
+    .await
+    {
+        Ok(done) => Ok(Some(done)),
+        Err(e) if e.is_canceled() => Err(ExecError::Canceled),
+        Err(e) => {
+            wp_core::log_warn!("传输", "aria2c 下载失败（回退内置下载）：{e}");
+            Ok(None)
+        }
+    }
 }
 
 /// 跨盘复制单文件（目录已由计划层展开为文件任务；目标目录先 ensure，失败时不白下载）。

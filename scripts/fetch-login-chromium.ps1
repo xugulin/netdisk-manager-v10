@@ -1,4 +1,4 @@
-# 下载并精简 Chromium（Windows 版）—— 只用于登录窗口的「登录内核」。
+﻿# 下载并精简 Chromium（Windows 版）—— 只用于登录窗口的「登录内核」。
 #
 # 用法（PowerShell）：
 #   .\scripts\fetch-login-chromium.ps1              # 取官方最新快照

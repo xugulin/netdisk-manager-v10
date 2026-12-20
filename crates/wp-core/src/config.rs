@@ -96,6 +96,23 @@ pub struct DownloadConfig {
     pub segment_threshold: u64,
     /// 断点续传
     pub resume: bool,
+    /// 使用 aria2c 外部下载器加速普通 HTTP 直链（自动探测/下载 aria2c；失败自动回退内置下载器）
+    #[serde(default = "default_aria2_enabled")]
+    pub aria2: bool,
+    /// aria2c 每服务器并发连接数（--split / --max-connection-per-server）
+    #[serde(default = "default_aria2_connections")]
+    pub aria2_connections: usize,
+    /// aria2c 可执行文件路径（空 = 自动探测 / 首次使用时自动下载官方版）
+    #[serde(default)]
+    pub aria2_path: String,
+}
+
+fn default_aria2_enabled() -> bool {
+    true
+}
+
+fn default_aria2_connections() -> usize {
+    16
 }
 
 impl Default for DownloadConfig {
@@ -104,6 +121,9 @@ impl Default for DownloadConfig {
             segments: 4,
             segment_threshold: 32 * 1024 * 1024,
             resume: true,
+            aria2: true,
+            aria2_connections: 16,
+            aria2_path: String::new(),
         }
     }
 }

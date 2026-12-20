@@ -250,6 +250,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .filter(|e| s.selected.contains(&e.path))
         .cloned()
         .collect();
+    let selected_media: Option<RemoteEntry> = selected_entries
+        .iter()
+        .find(|e| !e.is_dir && crate::pages::player::is_media_file(&e.name))
+        .cloned();
     let has_selection = !selected_paths.is_empty();
     let single = selected_paths.len() == 1;
     ui.horizontal(|ui| {
@@ -261,6 +265,22 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         }
         if widgets::tool_button(ui, &t, "＋ 新建文件夹", caps.mkdir).clicked() {
             actions.push(Action::NewFolder);
+        }
+        if widgets::tool_button(ui, &t, "▶ 播放", selected_media.is_some())
+            .on_hover_text("在播放器页播放选中的视频/音频")
+            .clicked()
+        {
+            if let Some(e) = &selected_media {
+                actions.push(Action::Play(e.clone()));
+            }
+        }
+        if widgets::tool_button(ui, &t, "🪟 独立播放", selected_media.is_some())
+            .on_hover_text("弹出 VLC 风格的独立播放窗口（共享同一路播放）")
+            .clicked()
+        {
+            if let Some(e) = &selected_media {
+                actions.push(Action::PlayIndependent(e.clone()));
+            }
         }
         // 目录也支持下载（引擎递归下载，保持嵌套结构）
         if widgets::tool_button(ui, &t, "⬇ 下载", caps.download && has_selection).clicked() {
@@ -614,6 +634,12 @@ fn context_menu(ui: &mut Ui, e: &RemoteEntry) -> Option<Action> {
             action = Some(Action::Play(e.clone()));
             ui.close();
         }
+        if crate::pages::player::is_media_file(&e.name)
+            && ui.button("🪟 独立播放（VLC 式窗口）").clicked()
+        {
+            action = Some(Action::PlayIndependent(e.clone()));
+            ui.close();
+        }
         if ui.button("⬇ 下载").clicked() {
             action = Some(Action::Download(vec![e.path.clone()]));
             ui.close();
@@ -681,6 +707,8 @@ pub enum Action {
     Open(RemoteEntry),
     /// 用播放器打开该媒体文件（右键「▶ 播放」）
     Play(RemoteEntry),
+    /// 在独立播放窗口中打开该媒体文件（VLC 式窗口，共享同一路播放）
+    PlayIndependent(RemoteEntry),
     OpenTools(ToolsTab),
     LoadThumb(RemoteEntry),
 }
@@ -849,6 +877,10 @@ fn apply(app: &mut App, action: Action) {
         }
         Action::Open(e) => app.open_entry(&e),
         Action::Play(e) => app.open_player_remote_entry(&e),
+        Action::PlayIndependent(e) => {
+            app.open_player_remote_entry(&e);
+            app.open_independent_window();
+        }
         Action::LoadThumb(e) => app.request_thumbnail(&e),
         Action::OpenTools(tab) => {
             app.page = crate::app::Page::Tools;

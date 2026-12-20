@@ -6,15 +6,15 @@ name: release
 #   ③ 发布：测试全部通过后创建 GitHub Release，上传 win64 / linux-x64 两个包
 #
 # 触发：
-#   * 手动：Actions → release → Run workflow（可指定 tag，默认 v1.0.1）
+#   * 手动：Actions → release → Run workflow（可指定 tag，默认 v1.0.3）
 #   * 推送 tag：v*
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "发布标签（如 v1.0.1）"
+        description: "发布标签（如 v1.0.3）"
         required: true
-        default: "v1.0.1"
+        default: "v1.0.3"
       publish:
         description: "测试通过后创建 Release（关掉只跑测试）"
         type: boolean
@@ -73,8 +73,6 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - os: windows-latest
-            target: win64
           - os: ubuntu-latest
             target: linux-x64
     runs-on: ${{ matrix.os }}
@@ -149,18 +147,42 @@ jobs:
             出/*.tar.gz
           if-no-files-found: error
 
+  # Windows 绿色版必须带「播放器运行时\」（libmpv-2.dll + FFmpeg/ANGLE 等依赖）：
+  # 否则真实播放引擎加载失败，点开网盘/本地视频只会看到演示画面（v1.0.2 的根因之一）。
+  # 直接复用 player-windows.yml 的「源码构建 LGPL libmpv → 打包 → 结构/运行时校验」流程，
+  # 不再在 release.yml 里手工组装一个缺运行时的 zip。
+  windows-runtime:
+    name: Windows 绿色版（含播放器运行时）
+    needs: test
+    uses: ./.github/workflows/player-windows.yml
+
   release:
     name: 发布 Release
-    needs: package
+    needs: [package, windows-runtime]
     if: ${{ github.event_name == 'push' || inputs.publish }}
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
-      - name: 下载两个平台的产物
+      - name: 下载 Linux 产物
         uses: actions/download-artifact@v4
         with:
-          pattern: package-*
+          pattern: package-linux-*
           merge-multiple: true
           path: artifacts
+
+      - name: 下载 Windows 产物（含播放器运行时）
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-player-runtime
+          path: win-artifact
+
+      - name: 统一 Windows 资产文件名
+        run: |
+          set -euo pipefail
+          ls -lh artifacts win-artifact
+          mv "win-artifact/网盘管理-win64.zip" "artifacts/netdisk-manager-${TAG}-win64.zip"
+          ls -lh artifacts
 
       - name: 列出产物
         run: ls -lh artifacts
@@ -178,7 +200,7 @@ jobs:
 
             绿色版（解压即用，自带内置登录内核 Chromium）：
             - `netdisk-manager-<tag>-linux-x64.tar.gz`（Linux x64，含 `登录内核/`、`docs/`）
-            - `netdisk-manager-<tag>-win64.zip`（Windows x64，含 `登录内核\`、`docs\`）
+            - `netdisk-manager-<tag>-win64.zip`（Windows x64，含 `登录内核\`、`docs\`、`播放器运行时\`：libmpv-2.dll + FFmpeg/ANGLE 依赖）
 
             构建与测试：GitHub Actions 免费 runner（Windows + Linux 双平台单元测试通过后打包），
             登录内核版本见 `scripts/login-kernel.rev`。

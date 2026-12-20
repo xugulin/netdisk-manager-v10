@@ -207,7 +207,7 @@ pub fn paint_video(ui: &egui::Ui, area: Rect, player: &PlayerUi, t: &Theme) {
 /// 由播放页在 `render.paint_rect(ui, inner)` 之后调用，实现 UI/AI/弹幕叠加。
 pub fn paint_overlay(ui: &egui::Ui, inner: Rect, player: &PlayerUi, t: &Theme) {
     let painter = ui.painter();
-    paint_osd(painter, inner, player, t);
+    // 视频画面上不再叠加任何 OSD 文字（媒体名/libmpv/时间码/演示调试信息都不显示）。
 
     // 字幕/弹幕覆盖层裁剪到视频内容区（不侵入黑边/右侧面板）
     let overlay = painter.with_clip_rect(inner);
@@ -348,53 +348,6 @@ fn paint_mock_frame(painter: &Painter, rect: Rect, player: &PlayerUi, t: &Theme)
     );
 }
 
-/// 视频区 OSD：左上状态标签 / 右上时间码 / 左下媒体名。
-fn paint_osd(painter: &Painter, rect: Rect, player: &PlayerUi, t: &Theme) {
-    let pad = 10.0;
-    // 左上：演示/真实 引擎徽标 + 播放状态
-    let (state_text, state_color) = state_style(player.snapshot.state, t);
-    let tag = match player.backend {
-        EngineBackend::Mock => "演示媒体",
-        EngineBackend::Mpv => "libmpv",
-    };
-    painter.text(
-        Pos2::new(rect.left() + pad, rect.top() + pad),
-        Align2::LEFT_TOP,
-        format!("● {tag} · {state_text}"),
-        FontId::proportional(11.5),
-        state_color,
-    );
-
-    // 右上：时间码
-    let time = format!(
-        "{} / {}",
-        format_time(player.position),
-        format_time(player.duration)
-    );
-    painter.text(
-        Pos2::new(rect.right() - pad, rect.top() + pad),
-        Align2::RIGHT_TOP,
-        time,
-        FontId::proportional(11.5),
-        Color32::from_rgba_unmultiplied(230, 230, 240, 210),
-    );
-
-    // 左下：媒体名（截断，避免侵入字幕区）
-    let label = if player.source_label.chars().count() > 48 {
-        let s: String = player.source_label.chars().take(47).collect();
-        format!("{s}…")
-    } else {
-        player.source_label.clone()
-    };
-    painter.text(
-        Pos2::new(rect.left() + pad, rect.bottom() - rect.height() * 0.30),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(11.0),
-        Color32::from_rgba_unmultiplied(190, 195, 210, 160),
-    );
-}
-
 /// 状态 → (中文文案, 颜色)。
 pub fn state_style(state: PlayerState, t: &Theme) -> (&'static str, Color32) {
     match state {
@@ -411,27 +364,44 @@ pub fn state_style(state: PlayerState, t: &Theme) -> (&'static str, Color32) {
 
 /// 字幕覆盖层（Mock 用演示 cue；真实引擎用 SubtitleCue 事件回填的文本）。
 fn paint_subtitle(painter: &Painter, rect: Rect, player: &PlayerUi, t: &Theme) {
+    // 播放结束/未播放/错误态：不再显示残留字幕（视频停了字幕也要消失）。
+    if matches!(
+        player.snapshot.state,
+        PlayerState::Ended | PlayerState::Idle | PlayerState::Error
+    ) {
+        return;
+    }
     let sub = &player.subtitle;
+    let is_mock = player.backend == EngineBackend::Mock;
     let text = match &sub.current_cue {
-        Some(text) if player.backend == EngineBackend::Mpv => text.clone(),
-        _ => match demo_cue(player.position) {
+        Some(text) => text.clone(),
+        // 只有演示引擎（Mock 演示媒体）才用内置演示字幕；真实视频没字幕时什么都不画，
+        // 绝不把「Mock 演示字幕 / AI translated subtitle preview」这类调试文字漏到真实画面上。
+        None if is_mock => match demo_cue(player.position) {
             Some(text) => text.to_string(),
             None => return,
         },
+        None => return,
     };
-    let base = (rect.height() * 0.030 * sub.font_scale()).clamp(10.0, 44.0);
+    // 主/副字幕分别按各自字号倍率计算像素，且取消旧的全屏 44px 上限（长视频全屏太小）。
+    // 默认：主字幕 1.0x、副字幕 0.68x —— 主字幕更大，副字幕更小。
+    let primary_base = (rect.height() * 0.045 * sub.font_scale()).clamp(12.0, 96.0);
+    let secondary_base =
+        (rect.height() * 0.045 * sub.secondary_font_scale()).clamp(8.0, 80.0);
+    let primary_family = crate::fonts::subtitle_font_family(&sub.primary_font);
+    let secondary_family = crate::fonts::subtitle_font_family(&sub.secondary_font);
     let y = rect.bottom() - rect.height() * sub.margin_ratio.clamp(0.0, 0.4);
     let pos = Pos2::new(rect.center().x, y);
 
     let color = sub.color();
     // 描边：先画深色偏移副本
     let outline = SubtitleOutline::from(sub.outline);
-    for (dx, dy) in outline.offsets {
+    for &(dx, dy) in &outline.offsets {
         painter.text(
             pos + Vec2::new(dx, dy),
             Align2::CENTER_BOTTOM,
             &text,
-            FontId::proportional(base),
+            FontId::new(primary_base, primary_family.clone()),
             Color32::from_black_alpha(220),
         );
     }
@@ -439,23 +409,38 @@ fn paint_subtitle(painter: &Painter, rect: Rect, player: &PlayerUi, t: &Theme) {
         pos,
         Align2::CENTER_BOTTOM,
         &text,
-        FontId::proportional(base),
+        FontId::new(primary_base, primary_family.clone()),
         color,
     );
 
-    // 副字幕（双语/AI 译文占位）：主字幕上方一行
+    // 副字幕（双语/AI 译文轨）：主字幕上方一行，使用独立的字体与字号。
     if sub.secondary_visible {
-        let sec = match &sub.secondary_cue {
-            Some(text) => text.clone(),
-            None => "AI translated subtitle preview · 演示副字幕（双语布局占位）".to_string(),
-        };
-        painter.text(
-            pos + Vec2::new(0.0, -(base * 1.35)),
-            Align2::CENTER_BOTTOM,
-            sec,
-            FontId::proportional(base * 0.82),
-            t.accent,
-        );
+        if let Some(sec) = match &sub.secondary_cue {
+            Some(text) => Some(text.clone()),
+            None if is_mock => {
+                Some("AI translated subtitle preview · 演示副字幕（双语布局占位）".to_string())
+            }
+            None => None,
+        } {
+            let sec_pos = pos + Vec2::new(0.0, -(primary_base * 1.12 + 1.0));
+            // 副字幕也加轻描边，避免浅色译文在亮画面上看不清。
+            for &(dx, dy) in &outline.offsets {
+                painter.text(
+                    sec_pos + Vec2::new(dx * 0.75, dy * 0.75),
+                    Align2::CENTER_BOTTOM,
+                    &sec,
+                    FontId::new(secondary_base, secondary_family.clone()),
+                    Color32::from_black_alpha(200),
+                );
+            }
+            painter.text(
+                sec_pos,
+                Align2::CENTER_BOTTOM,
+                sec,
+                FontId::new(secondary_base, secondary_family.clone()),
+                t.accent,
+            );
+        }
     }
 }
 

@@ -51,11 +51,26 @@ mod engine;
 #[allow(dead_code)] // 手写绑定天然会有未用到的常量/事件 id，保留全部定义便于对照头文件
 pub(crate) mod ffi;
 mod props;
+#[cfg(target_os = "windows")]
+mod dll_path;
 #[cfg(feature = "render-gl")]
 pub mod render;
 
 pub use engine::{MpvEngine, RenderSource};
 pub use props::OBSERVED_PROPERTIES;
+
+/// Windows：把随包 `播放器运行时\` 注册进进程 DLL 搜索路径（其他平台空实现）。
+///
+/// `播放器运行时\libmpv-2.dll` 的依赖 DLL（FFmpeg/libass/libplacebo、ANGLE 的
+/// `libEGL.dll`/`libGLESv2.dll`）都在同一子目录；Windows 加载 DLL 时不会自动搜
+/// 子目录，不注册就会加载失败。GUI 必须在创建窗口/GL 上下文**之前**调用一次
+/// （见 `wp-gui/src/main.rs`）；`load_library` 内部也会兜底调用（幂等）。
+#[cfg(target_os = "windows")]
+pub use dll_path::init_runtime_dll_dirs;
+
+/// 非 Windows 平台：无需注册 DLL 搜索路径（空实现，保持调用方跨平台）。
+#[cfg(not(target_os = "windows"))]
+pub fn init_runtime_dll_dirs() {}
 
 /// 渲染模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,6 +375,10 @@ pub fn library_candidates() -> Vec<PathBuf> {
 /// `path = None` 时按 [`library_candidates`] 顺序尝试；失败信息包含**每个**尝试过的
 /// 路径与原因，便于用户排查「没装 mpv / 装的是不能渲染的精简版」。
 pub fn load_library(path: Option<&Path>) -> Result<Arc<MpvLibrary>> {
+    // Windows：先确保随包「播放器运行时」在 DLL 搜索路径里，否则 libmpv 的依赖
+    // （avcodec-*.dll 等）找不到，dlopen 失败 → 播放器只能回退演示引擎。
+    #[cfg(target_os = "windows")]
+    init_runtime_dll_dirs();
     let candidates: Vec<LibraryCandidate> = match path {
         Some(p) => vec![LibraryCandidate {
             path: p.to_path_buf(),

@@ -528,6 +528,9 @@ impl Worker {
 
     fn handle_open(&mut self, source: MediaSource) {
         self.reset_for_open();
+        // pause 是 mpv 的全局属性，不会随 loadfile 自动重置；不显式清掉会导致上一次暂停/
+        // 播完后新打开的视频仍处于暂停态（要再点一次播放）。打开新源一律从头自动播放。
+        let _ = self.raw().set_property_flag("pause", false);
         // 网络源（含 HLS m3u8）：请求头用 **list 属性** 逐项设置。
         // mpv 会把 http-header-fields 透传给 FFmpeg 的 avformat `headers`，
         // 因此 m3u8 与每个 .ts 分片都会带上 Cookie/Referer/UA（夸克 HLS 必需）。
@@ -672,9 +675,9 @@ impl Worker {
                 Ok(())
             }
             PlayerCommand::SetSecondarySubtitleVisible(visible) => {
-                // FLAG 属性（实测 0.41 存在）；失败按可恢复错误上报。
-                self.raw()
-                    .set_property_flag("secondary-sub-visibility", visible)?;
+                // mpv 自带字幕渲染已统一关闭（见 props::build_options 的
+                // sub-visibility / secondary-sub-visibility）：主/副字幕都由应用内
+                // egui overlay 绘制，避免同一字幕出现两排。这里只更新 UI 状态。
                 self.core
                     .shared
                     .update(|s| s.secondary_subtitle_visible = visible);

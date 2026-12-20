@@ -143,6 +143,65 @@ function Resolve-Existing([string]$p) {
   return ""
 }
 
+# 读取 PE 导入表里的 DLL 名（不依赖 dumpbin）。用于 W7e 检查运行时「传递依赖闭合」。
+# 背景：MSYS2 ldd 对 Windows PE 只列直接依赖；曾漏掉 libass→fontconfig/freetype/harfbuzz、
+# libplacebo→libdovi、libbluray→libxml2 等传递依赖，导致用户机 LoadLibrary(libmpv) 报 126。
+function Get-PeImportedDllNames {
+  param([string]$Path)
+  $names = New-Object System.Collections.Generic.List[string]
+  try {
+    $b = [System.IO.File]::ReadAllBytes($Path)
+    if ($b.Length -lt 64 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) { return @() }
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    if ($pe -lt 0 -or ($pe + 24) -gt $b.Length) { return @() }
+    if ($b[$pe] -ne 0x50 -or $b[$pe + 1] -ne 0x45) { return @() }
+    $numSec = [int][BitConverter]::ToUInt16($b, $pe + 6)
+    $optSize = [int][BitConverter]::ToUInt16($b, $pe + 20)
+    $opt = $pe + 24
+    $magic = [int][BitConverter]::ToUInt16($b, $opt)
+    if ($magic -eq 0x20b) { $dd = $opt + 112 }
+    elseif ($magic -eq 0x10b) { $dd = $opt + 96 }
+    else { return @() }
+    $impRva = [BitConverter]::ToUInt32($b, $dd + 8)
+    if ($impRva -eq 0) { return @() }
+    $secs = @()
+    $secOff = $opt + $optSize
+    for ($i = 0; $i -lt $numSec; $i++) {
+      $o = $secOff + $i * 40
+      $secs += @{
+        rva  = [BitConverter]::ToUInt32($b, $o + 12)
+        size = [Math]::Max([BitConverter]::ToUInt32($b, $o + 8), [BitConverter]::ToUInt32($b, $o + 16))
+        ptr  = [BitConverter]::ToUInt32($b, $o + 20)
+      }
+    }
+    $rvaToOff = {
+      param([uint32]$rva)
+      foreach ($s in $secs) {
+        if ($rva -ge $s.rva -and $rva -lt ($s.rva + $s.size)) {
+          return [int]($s.ptr + ($rva - $s.rva))
+        }
+      }
+      return -1
+    }
+    $off = & $rvaToOff $impRva
+    if ($off -lt 0) { return @() }
+    for ($k = 0; $k -lt 4096; $k++) {
+      $d = $off + $k * 20
+      if (($d + 20) -gt $b.Length) { break }
+      $nameRva = [BitConverter]::ToUInt32($b, $d + 12)
+      if ($nameRva -eq 0) { break }
+      $no = & $rvaToOff $nameRva
+      if ($no -lt 0 -or $no -ge $b.Length) { continue }
+      $end = $no
+      while ($end -lt $b.Length -and $b[$end] -ne 0) { $end++ }
+      if ($end -gt $no) {
+        $names.Add([System.Text.Encoding]::ASCII.GetString($b, $no, $end - $no))
+      }
+    }
+  } catch { }
+  return @($names)
+}
+
 # ── 帮助 ──────────────────────────────────────────────────
 if ($Help) {
   Get-Content $PSCommandPath | Select-Object -First 34 | ForEach-Object { $_ -replace '^# ?', '' }
@@ -250,6 +309,29 @@ if (-not $RuntimePath) {
     Add-Check "W7d" "ANGLE DLL 就位" "PASS" "libEGL.dll + libGLESv2.dll（先跑 scripts\fetch-angle.ps1）"
   } else {
     Add-Check "W7d" "ANGLE DLL 就位" "FAIL" "缺少 libEGL.dll/libGLESv2.dll（先跑 scripts\fetch-angle.ps1）"
+  }
+
+  # W7e：运行时 DLL 传递依赖闭合（只看文件存在不够；缺 fontconfig/freetype/libdovi 等
+  # 传递依赖时 libmpv 在用户机 LoadLibrary 报 126，之前 CI 仅靠 PATH 兜底看不到）
+  try {
+    $rtDlls = @(Get-ChildItem -LiteralPath $RuntimePath -Filter *.dll -File)
+    $missingDeps = @()
+    foreach ($d in $rtDlls) {
+      foreach ($imp in @(Get-PeImportedDllNames $d.FullName)) {
+        if ($imp -match '^(api|ext)-ms-win') { continue }
+        if (Test-Path -LiteralPath (Join-Path $RuntimePath $imp)) { continue }
+        if (Test-Path -LiteralPath (Join-Path $env:WINDIR "System32\$imp")) { continue }
+        $missingDeps += "$($d.Name) -> $imp"
+      }
+    }
+    $missingDeps = @($missingDeps | Sort-Object -Unique)
+    if ($missingDeps.Count -eq 0) {
+      Add-Check "W7e" "运行时 DLL 依赖闭合" "PASS" "$($rtDlls.Count) 个 DLL 的导入表全部可解析（随包或 System32）"
+    } else {
+      Add-Check "W7e" "运行时 DLL 依赖闭合" "FAIL" ("缺少传递依赖（用户机 LoadLibrary 会 126）：" + (($missingDeps | Select-Object -First 12) -join '; '))
+    }
+  } catch {
+    Add-Check "W7e" "运行时 DLL 依赖闭合" "FAIL" ("依赖检查异常：" + $_.Exception.Message)
   }
 }
 

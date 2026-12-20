@@ -25,9 +25,15 @@ pub struct SubtitleUi {
     pub selected: Option<i64>,
     /// 字幕延迟（秒，正=延后）。
     pub delay_secs: f64,
-    /// 预览字号（egui 点，叠加视频高度缩放）。
+    /// 主字幕字号倍率（egui 点，叠加视频高度缩放；默认 1.0）。
     pub font_size: f32,
-    /// 预览位置（距视频底部比例 0~0.4）。
+    /// 副字幕字号倍率（独立设置；默认 0.68，主字幕更大、副字幕更小）。
+    pub secondary_font_size: f32,
+    /// 主字幕字体 key（见 `fonts::subtitle_font_options`）。
+    pub primary_font: String,
+    /// 副字幕字体 key（与主字幕独立设置）。
+    pub secondary_font: String,
+    /// 预览位置（距视频底部比例 0~0.4；越小越贴底）。
     pub margin_ratio: f32,
     /// 预览描边粗细（0~4）。
     pub outline: f32,
@@ -55,7 +61,10 @@ impl Default for SubtitleUi {
             selected: None,
             delay_secs: 0.0,
             font_size: 1.0,
-            margin_ratio: 0.085,
+            secondary_font_size: 0.68,
+            primary_font: "default".into(),
+            secondary_font: "default".into(),
+            margin_ratio: 0.030,
             outline: 2.0,
             color: Color32::WHITE,
             style_preset: "默认（跟随片源）".into(),
@@ -71,6 +80,10 @@ impl SubtitleUi {
     /// 字号倍率（1.0 = 基准字号，叠加视频高度计算像素）。
     pub fn font_scale(&self) -> f32 {
         self.font_size.clamp(0.5, 3.0)
+    }
+
+    pub fn secondary_font_scale(&self) -> f32 {
+        self.secondary_font_size.clamp(0.3, 2.5)
     }
 
     pub fn color(&self) -> Color32 {
@@ -130,22 +143,36 @@ pub fn show(player: &mut PlayerUi, t: &Theme, ui: &mut Ui, actions: &mut Vec<Pla
     ui.add_space(2.0);
 
     // ── 主/副字幕开关 ──
+    let has_subtitle_track = player.subtitle.selected.is_some()
+        || player
+            .snapshot
+            .tracks
+            .iter()
+            .any(|tr| tr.kind == Some(TrackKind::Subtitle));
     let mut enabled = player.subtitle.enabled;
     if ui
         .checkbox(&mut enabled, "主字幕显示（S）")
         .on_hover_text("也可以通过键盘 S 快速开关")
         .changed()
     {
-        player.subtitle.enabled = enabled;
-        let id = if enabled {
-            player.subtitle.selected.unwrap_or(1)
+        if enabled && !has_subtitle_track {
+            player.subtitle.enabled = false;
+            actions.push(PlayerAction::Toast(
+                crate::app::ToastKind::Info,
+                "当前视频没有字幕".into(),
+            ));
         } else {
-            -1
-        };
-        cmds.push(PlayerCommand::SelectTrack {
-            kind: TrackKind::Subtitle,
-            id,
-        });
+            player.subtitle.enabled = enabled;
+            let id = if enabled {
+                player.subtitle.selected.unwrap_or(1)
+            } else {
+                -1
+            };
+            cmds.push(PlayerCommand::SelectTrack {
+                kind: TrackKind::Subtitle,
+                id,
+            });
+        }
     }
     let mut secondary = player.subtitle.secondary_visible;
     if ui
@@ -360,17 +387,33 @@ pub fn show(player: &mut PlayerUi, t: &Theme, ui: &mut Ui, actions: &mut Vec<Pla
                 }
             });
         if ui.small_button("重置样式").clicked() {
-            player.subtitle.font_size = 1.0;
-            player.subtitle.margin_ratio = 0.085;
-            player.subtitle.outline = 2.0;
-            player.subtitle.color = Color32::WHITE;
-            player.subtitle.style_preset = "默认（跟随片源）".into();
+            reset_subtitle_style(&mut player.subtitle);
         }
     });
+    // ── 主/副字幕分别设置字体与字号 ──
+    ui.label(RichText::new("主字幕").size(13.0).strong().color(t.text));
     ui.horizontal(|ui| {
-        ui.label(RichText::new("字号").size(12.0).color(t.text_weak));
+        ui.label(RichText::new("字体").size(12.0).color(t.text_weak));
+        subtitle_font_combo(ui, "sub_primary_font", &mut player.subtitle.primary_font);
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("大小").size(12.0).color(t.text_weak));
         ui.add(
             egui::Slider::new(&mut player.subtitle.font_size, 0.5..=3.0)
+                .show_value(true)
+                .fixed_decimals(2)
+                .suffix("x"),
+        );
+    });
+    ui.label(RichText::new("副字幕").size(13.0).strong().color(t.text));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("字体").size(12.0).color(t.text_weak));
+        subtitle_font_combo(ui, "sub_secondary_font", &mut player.subtitle.secondary_font);
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("大小").size(12.0).color(t.text_weak));
+        ui.add(
+            egui::Slider::new(&mut player.subtitle.secondary_font_size, 0.3..=2.5)
                 .show_value(true)
                 .fixed_decimals(2)
                 .suffix("x"),
@@ -394,7 +437,7 @@ pub fn show(player: &mut PlayerUi, t: &Theme, ui: &mut Ui, actions: &mut Vec<Pla
     widgets::hint(
         ui,
         t,
-        "样式覆盖（--sub-ass-override / 位置 / 颜色）在 MpvEngine 属性接入后生效；当前为预览。",
+        "主/副字幕的字体与大小分别独立生效；默认主字幕更大、副字幕更小且在上一行。\n位置数值越小越贴底；样式为应用内字幕 overlay 实时设置。",
     );
 
     // ── 外挂字幕导入 / 重新加载 ──
@@ -435,47 +478,109 @@ pub fn show(player: &mut PlayerUi, t: &Theme, ui: &mut Ui, actions: &mut Vec<Pla
 
     // ── AI 翻译入口 ──
     ui.add_space(8.0);
-    if widgets::primary_button(ui, t, "🤖 AI 翻译字幕（双语）").clicked() {
-        actions.push(PlayerAction::SwitchPanel(super::PlayerPanel::Ai));
-        actions.push(PlayerAction::Toast(
-            crate::app::ToastKind::Info,
-            "已切到 AI 面板：翻译管线（T20）接入后此处一键生成双语字幕".into(),
-        ));
+    if player.ai.enabled {
+        if widgets::primary_button(ui, t, "🤖 AI 翻译字幕（双语）").clicked() {
+            actions.push(PlayerAction::SwitchPanel(super::PlayerPanel::Ai));
+                actions.push(PlayerAction::Toast(
+                    crate::app::ToastKind::Info,
+                    "已切到 AI 面板：翻译管线（T20）接入后此处一键生成双语字幕".into(),
+                ));
+            }
+        if widgets::secondary_button(ui, t, "⚡ AI 生成字幕（无字幕视频 · 整片转写）").clicked() {
+            actions.push(PlayerAction::AiGenerateSubtitles { offline: false });
+        }
+        if player.ai.gen_running {
+            if player.ai.gen_deferred {
+                widgets::hint(
+                    ui,
+                    t,
+                    "已排队：在线视频播放期间不抽取音轨（避免抢带宽卡顿），播放结束后自动开始整片生成。也可点「不播放直接生成」立即开始（会自动暂停播放）。",
+                );
+                if ui.small_button("取消排队").clicked() {
+                    actions.push(PlayerAction::CancelAiSubtitles);
+                }
+            } else {
+                let secs = player.ai.gen_elapsed_secs().unwrap_or(0);
+                widgets::hint(
+                    ui,
+                    t,
+                    &format!(
+                        "AI 正在生成字幕…（后台整片转写，已用时 {:02}:{:02}；可点 AI 面板取消）",
+                        secs / 60,
+                        secs % 60
+                    ),
+                );
+                if ui.small_button("取消生成").clicked() {
+                    actions.push(PlayerAction::CancelAiSubtitles);
+                }
+            }
+        } else if !player.ai.gen_status.is_empty() {
+            widgets::hint(ui, t, &player.ai.gen_status);
+        }
+        widgets::hint(
+            ui,
+            t,
+            "AI 生成字幕 → SRT/ASS → sub-add 注入；AI 翻译 → 双语 ASS 注入副字幕轨",
+        );
+    } else {
+        widgets::hint(ui, t, "AI 功能已关闭（在 AI 面板或「🎛 界面」菜单中可开启）");
     }
-    widgets::hint(
-        ui,
-        t,
-        "AI 双语字幕 → wp-subtitle 生成 ASS → sub-add + sub-reload 注入",
-    );
 
     for cmd in cmds {
         actions.push(PlayerAction::Command(cmd));
     }
 }
 
-/// 预设 → 本地预览参数（后续与 libass 样式覆盖同源）。
+fn subtitle_font_combo(ui: &mut Ui, id: &str, value: &mut String) {
+    let options = crate::fonts::subtitle_font_options();
+    let current = options
+        .iter()
+        .find(|(k, _)| *k == value.as_str())
+        .map(|(_, label)| *label)
+        .unwrap_or("系统默认（微软雅黑）");
+    egui::ComboBox::from_id_salt(id)
+        .width(160.0)
+        .selected_text(current)
+        .show_ui(ui, |ui| {
+            for (key, label) in options {
+                ui.selectable_value(value, key.to_string(), label);
+            }
+        });
+}
+
+fn reset_subtitle_style(sub: &mut SubtitleUi) {
+    sub.font_size = 1.0;
+    sub.secondary_font_size = 0.68;
+    sub.primary_font = "default".into();
+    sub.secondary_font = "default".into();
+    sub.margin_ratio = 0.030;
+    sub.outline = 2.0;
+    sub.color = Color32::WHITE;
+    sub.style_preset = "默认（跟随片源）".into();
+}
+
+/// 预设 → 本地字幕 overlay 参数（主/副字幕字体与大小独立）。
 fn apply_style_preset(sub: &mut SubtitleUi, preset: &str) {
     match preset {
         "大字号高对比" => {
             sub.font_size = 1.45;
+            sub.secondary_font_size = 1.0;
             sub.outline = 3.0;
             sub.color = Color32::WHITE;
         }
         "描边加粗" => {
             sub.font_size = 1.0;
+            sub.secondary_font_size = 0.68;
             sub.outline = 4.0;
         }
         "底部贴边" => {
-            sub.margin_ratio = 0.02;
+            sub.margin_ratio = 0.012;
         }
         "顶部显示" => {
             sub.margin_ratio = 0.36;
         }
         _ => {
-            sub.font_size = 1.0;
-            sub.margin_ratio = 0.085;
-            sub.outline = 2.0;
-            sub.color = Color32::WHITE;
+            reset_subtitle_style(sub);
         }
     }
 }
@@ -560,6 +665,13 @@ mod tests {
         assert!(sub.margin_ratio > 0.3);
         apply_style_preset(&mut sub, "默认（跟随片源）");
         assert_eq!(sub.font_size, 1.0);
-        assert!((sub.margin_ratio - 0.085).abs() < 1e-6);
+        assert_eq!(sub.secondary_font_size, 0.68);
+        assert!(
+            sub.font_size > sub.secondary_font_size,
+            "默认主字幕必须大于副字幕"
+        );
+        assert!((sub.margin_ratio - 0.030).abs() < 1e-6);
+        assert_eq!(sub.primary_font, "default");
+        assert_eq!(sub.secondary_font, "default");
     }
 }

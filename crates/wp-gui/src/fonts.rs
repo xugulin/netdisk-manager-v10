@@ -8,7 +8,39 @@
 //! TTC（字体集合）通过 `FontData.index` 选面；Noto Sans CJK 的 index 2 是简体中文。
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// 已注册的额外字幕字体族（除默认系统字体外的 key）。
+static SUBTITLE_FONT_KEYS: OnceLock<Vec<&'static str>> = OnceLock::new();
+
+/// 字幕字体可选项（key, 界面名称）。默认直接用界面中文字体（Windows 通常是微软雅黑）；
+/// 其他中文字体在启动时注册为独立 egui 字体族，用户可在字幕面板分别为主/副字幕选择。
+pub fn subtitle_font_options() -> Vec<(&'static str, &'static str)> {
+    let mut v = vec![("default", "系统默认（微软雅黑）")];
+    if let Some(keys) = SUBTITLE_FONT_KEYS.get() {
+        for (key, label) in [("hei", "黑体"), ("song", "宋体"), ("kai", "楷体")] {
+            if keys.contains(&key) {
+                v.push((key, label));
+            }
+        }
+    }
+    v
+}
+
+/// 把字幕字体 key 映射到 egui 字体族；未注册/未知 key 安全回退到系统默认。
+pub fn subtitle_font_family(key: &str) -> egui::FontFamily {
+    if key.is_empty() || key == "default" {
+        return egui::FontFamily::Proportional;
+    }
+    let available = SUBTITLE_FONT_KEYS
+        .get()
+        .is_some_and(|keys| keys.iter().any(|k| *k == key));
+    if available {
+        egui::FontFamily::Name(Arc::from(format!("sub-{key}").as_str()))
+    } else {
+        egui::FontFamily::Proportional
+    }
+}
 
 /// 探测到的字体信息（目前仅日志用，保留字段便于设置页展示）。
 #[derive(Debug, Clone)]
@@ -131,6 +163,38 @@ pub fn install(ctx: &egui::Context, custom: Option<&str>) -> Option<LoadedFont> 
                 },
             ],
         ));
+        // 额外字幕字体：黑体 / 宋体 / 楷体（仅 Windows 系统字体存在时注册）。
+        // 每个字体注册为独立 FontFamily，供播放器分别给主/副字幕选择；加载失败不影响默认字体。
+        let mut extra_keys: Vec<&'static str> = Vec::new();
+        #[cfg(target_os = "windows")]
+        {
+            let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+            for (key, file, index) in [
+                ("hei", "simhei.ttf", 0u32),
+                ("song", "simsun.ttc", 0u32),
+                ("kai", "simkai.ttf", 0u32),
+            ] {
+                let fp = format!("{win}\\Fonts\\{file}");
+                let Ok(extra_bytes) = std::fs::read(&fp) else {
+                    continue;
+                };
+                if extra_bytes.len() < 100 * 1024 {
+                    continue;
+                }
+                let family = egui::FontFamily::Name(Arc::from(format!("sub-{key}").as_str()));
+                ctx.add_font(egui::epaint::text::FontInsert::new(
+                    &format!("subtitle-{key}"),
+                    egui::FontData::from_blob(Arc::new(extra_bytes), index),
+                    vec![egui::epaint::text::InsertFontFamily {
+                        family,
+                        priority: egui::epaint::text::FontPriority::Highest,
+                    }],
+                ));
+                extra_keys.push(key);
+                wp_core::log_info!("界面", "已加载字幕字体：{file}（key={key}）");
+            }
+        }
+        let _ = SUBTITLE_FONT_KEYS.set(extra_keys);
         wp_core::log_info!("界面", "已加载中文字体：{}（索引 {}）", path, index);
         return Some(LoadedFont { path, index });
     }

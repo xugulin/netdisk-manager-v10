@@ -591,7 +591,8 @@ mod whisper_tests {
             "超时应及时返回并 kill，实际耗时 {:?}",
             started.elapsed()
         );
-        assert_eq!(err.kind(), wp_core::ErrorKind::Network);
+        // 超时是本地计算超时，不是网络错误（旧实现误报“网络错误”会误导排查）。
+        assert_eq!(err.kind(), wp_core::ErrorKind::Other);
         assert!(err.to_string().contains("超时"), "错误应可读：{err}");
     }
 

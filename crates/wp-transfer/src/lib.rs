@@ -20,6 +20,7 @@
 
 mod control;
 mod engine;
+mod aria2;
 pub mod plan;
 mod store;
 

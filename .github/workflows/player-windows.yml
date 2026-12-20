@@ -9,7 +9,7 @@ name: player-windows
 #                        → windows-verify.ps1（W1–W7，CI 中 GL 项 SKIP）→ 上传 zip + 验收报告
 #
 # 触发：
-#   * push tag `v*`
+#   * workflow_call（由 release.yml 在发布时调用，产物直接进 GitHub Release）
 #   * 手动：仓库 Actions 页 → player-windows → Run workflow（可改 mpv/FFmpeg 版本、是否尝试 GL 验收）
 #   * 本仓库当前无 GitHub 远端时：推送代码到 GitHub 后此文件即可直接使用（无需改路径）。
 #
@@ -22,6 +22,7 @@ name: player-windows
 #       CI 只自动完成 W2/W7 + 结构校验；其余需按 docs/PLAYER_WINDOWS_ANGLE.md 在目标 Windows 机器跑
 #       scripts/windows-verify.ps1（可用 -Sample1080/-Sample4K 补齐）。
 on:
+  workflow_call:
   workflow_dispatch:
     inputs:
       mpv_version:
@@ -37,10 +38,6 @@ on:
         required: false
         type: boolean
         default: false
-  push:
-    tags:
-      - "v*"
-
 permissions:
   contents: read
 
@@ -193,6 +190,12 @@ jobs:
       - name: 编译播放器（release）
         run: cargo build --release -p wp-gui -p wp-cli
 
+      # 绿色版必须带内置登录内核（Chromium），否则内置登录窗口不可用。
+      # release.yml 复用本工作流的 zip 作为 Windows 正式发行资产，因此这里一并拉取。
+      - name: 下载内置登录内核（Chromium）
+        shell: pwsh
+        run: ./scripts/fetch-login-chromium.ps1
+
       - name: 组装 出\网盘管理-win64
         shell: pwsh
         run: |
@@ -205,6 +208,12 @@ jobs:
           Copy-Item (Join-Path $meta.target_directory "release\wp-cli.exe") $out -ErrorAction SilentlyContinue
           Copy-Item docs (Join-Path $out "docs") -Recurse -ErrorAction SilentlyContinue
           Copy-Item README.md $out -ErrorAction SilentlyContinue
+          if (Test-Path "登录内核") {
+            Copy-Item "登录内核" (Join-Path $out "登录内核") -Recurse -Force
+            Write-Host "已打包登录内核（Chromium）"
+          } else {
+            throw "缺少 登录内核\：绿色版内置登录窗口不可用（先跑 scripts\fetch-login-chromium.ps1）"
+          }
           New-Item -ItemType File -Path (Join-Path $out "portable") | Out-Null
           if (Test-Path "assets\icons") {
             New-Item -ItemType Directory -Force -Path (Join-Path $out "图标") | Out-Null

@@ -287,6 +287,12 @@ pub fn build_options(config: &MpvConfig) -> Vec<(String, String)> {
         ("demuxer-max-back-bytes".into(), "100MiB".into()),
         // 字幕：默认不做同名自动加载（上层显式注入）；T9 可配 fuzzy/exact/all
         ("sub-auto".into(), config.sub_auto.clone()),
+        // 字幕统一由应用内 overlay 绘制（支持字体/描边/位置/双语/主副轨）。
+        // 必须关闭 mpv 自带字幕渲染，否则 libmpv 会把同一条字幕画进视频帧，
+        // 与 egui overlay 叠在一起出现“两排重复字幕”。`sub-text`/`secondary-sub-text`
+        // 事件不受可见性影响，仍用于驱动 overlay。
+        ("sub-visibility".into(), "no".into()),
+        ("secondary-sub-visibility".into(), "no".into()),
         // 截图控制
         ("screenshot-format".into(), "png".into()),
         (

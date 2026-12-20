@@ -197,6 +197,13 @@ impl LocalWhisperProvider {
         for extra in &self.opts.extra_args {
             command.arg(extra);
         }
+        #[cfg(windows)]
+        {
+            // 后台整片转写时不要抢走播放解码/渲染的 CPU，也不弹黑色控制台窗口。
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+            command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        }
 
         let child = command
             .spawn()
@@ -211,8 +218,8 @@ impl LocalWhisperProvider {
             }
             Err(_) => {
                 // 超时后 future 被丢弃 → Child 被 drop → kill_on_drop 终止子进程。
-                return Err(Error::network(format!(
-                    "whisper-cli 转写超时（{}s），已终止子进程：{}",
+                return Err(Error::other(format!(
+                    "本地转写超时（{}s），已终止 whisper-cli（长视频请在 AI 面板把「超时(秒)」调大，默认 3600s）：{}",
                     self.opts.timeout.as_secs().max(1),
                     path.display()
                 )));

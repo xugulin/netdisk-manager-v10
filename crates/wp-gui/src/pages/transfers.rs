@@ -4,6 +4,7 @@ use crate::app::{App, ConfirmAction, Dialog, ToastKind};
 use crate::theme::{self, Theme};
 use crate::widgets;
 use egui::{Color32, RichText, Sense, Stroke, Ui, Vec2};
+use std::path::{Path, PathBuf};
 use wp_core::model::{TaskKind, TaskState, TransferTask};
 
 pub fn show(app: &mut App, ui: &mut Ui) {
@@ -292,14 +293,27 @@ fn row(
 
     // 行尾操作按钮（右对齐）
     let id = task.id.clone();
+    // 已完成视频：播放最终文件；进行中/暂停的视频：播放已经下载到本地的部分
+    //（单段下载的 .part 或分段下载的首段 .part.0，都是从头开始的连续可播放前缀）。
+    let play_path = playable_local_path(task);
+    let play_label = if task.state == TaskState::Done {
+        "▶ 播放"
+    } else {
+        "▶ 播放已下载"
+    };
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
-            egui::pos2(rect.right() - 210.0, rect.top() + 6.0),
-            Vec2::new(210.0, h - 12.0),
+            egui::pos2(rect.right() - 250.0, rect.top() + 6.0),
+            Vec2::new(250.0, h - 12.0),
         )),
         |ui| {
             ui.horizontal(|ui| match task.state {
                 TaskState::Running => {
+                    if let Some(p) = &play_path {
+                        if ui.small_button(play_label).clicked() {
+                            actions.push(Act::PlayLocal(p.to_string_lossy().to_string()));
+                        }
+                    }
                     if ui.small_button("暂停").clicked() {
                         actions.push(Act::Pause(id.clone()));
                     }
@@ -316,6 +330,11 @@ fn row(
                     }
                 }
                 TaskState::Paused => {
+                    if let Some(p) = &play_path {
+                        if ui.small_button(play_label).clicked() {
+                            actions.push(Act::PlayLocal(p.to_string_lossy().to_string()));
+                        }
+                    }
                     if ui.small_button("继续").clicked() {
                         actions.push(Act::Resume(id.clone()));
                     }
@@ -332,6 +351,11 @@ fn row(
                     }
                 }
                 TaskState::Done => {
+                    if let Some(p) = &play_path {
+                        if ui.small_button(play_label).clicked() {
+                            actions.push(Act::PlayLocal(p.to_string_lossy().to_string()));
+                        }
+                    }
                     if ui.small_button("移除").clicked() {
                         actions.push(Act::Remove(id.clone()));
                     }
@@ -358,6 +382,48 @@ enum Act {
     ClearFinished,
     OpenDownloadDir,
     OpenLocal(String),
+    PlayLocal(String),
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn nonempty_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+/// 传输任务可播放的本地文件：
+/// - 已完成（Done）→ 最终文件；
+/// - 进行中/暂停（也可用于失败后保留的断点）→ 已下载的部分：
+///   `.part`（单段/aria2）或 `.part.0`（多段下载的起始段，字节从 0 开始）。
+fn playable_local_path(task: &TransferTask) -> Option<PathBuf> {
+    if task.kind != TaskKind::Download
+        || task.local_path.is_empty()
+        || !crate::pages::player::is_media_file(&task.file_name)
+    {
+        return None;
+    }
+    let local = PathBuf::from(&task.local_path);
+    if task.state == TaskState::Done {
+        return nonempty_file(&local).then_some(local);
+    }
+    if nonempty_file(&local) {
+        return Some(local); // aria2 等直接写最终文件（边下边写）
+    }
+    let part = append_suffix(&local, ".part");
+    if nonempty_file(&part) {
+        return Some(part);
+    }
+    let seg0 = append_suffix(&local, ".part.0");
+    if nonempty_file(&seg0) {
+        return Some(seg0);
+    }
+    None
 }
 
 fn apply(app: &mut App, act: Act) {
@@ -412,6 +478,9 @@ fn apply(app: &mut App, act: Act) {
             if let Err(e) = wp_core::paths::open_path(&target) {
                 app.toast(ToastKind::Error, format!("打开失败：{e}"));
             }
+        }
+        Act::PlayLocal(path) => {
+            app.open_player_local_file(PathBuf::from(path));
         }
     }
     app.tick_transfers(true);

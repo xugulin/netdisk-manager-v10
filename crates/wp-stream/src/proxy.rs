@@ -251,6 +251,22 @@ impl ProxyInner {
             .map(|s| s.stats())
     }
 
+    /// 当前会话的缓存快照（供 AI 字幕缓存直取复用）。
+    pub(crate) fn cache_snapshot(&self, token: &str) -> Option<crate::CacheSnapshot> {
+        let session = self.sessions.lock().ok()?.get(token).cloned()?;
+        let cache = &session.cache;
+        let n = cache.chunk_count();
+        let ready = (0..n)
+            .map(|i| matches!(cache.chunk_state(i), crate::cache::ChunkState::Ready))
+            .collect();
+        Some(crate::CacheSnapshot {
+            data_path: cache.data_path().to_path_buf(),
+            total: cache.total(),
+            chunk_bytes: cache.chunk_bytes(),
+            ready,
+        })
+    }
+
     pub(crate) fn close(&self, token: &str) {
         if let Ok(mut sessions) = self.sessions.lock() {
             if let Some(session) = sessions.remove(token) {

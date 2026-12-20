@@ -21,7 +21,7 @@ members = [
 default-members = ["crates/wp-gui", "crates/wp-cli"]
 
 [workspace.package]
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -71,6 +71,7 @@ qrcode = { version = "0.14", default-features = false, features = ["image"] }
 egui = "0.37"
 eframe = "0.37"
 rfd = "0.15"
+zhconv = "0.4"
 
 [profile.release]
 opt-level = 3

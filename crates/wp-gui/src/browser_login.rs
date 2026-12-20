@@ -58,6 +58,20 @@ pub fn login_url(kind: DriveKind) -> &'static str {
     }
 }
 
+/// 随包 Chromium 在部分 Windows 环境（项目位于 E:\ 中文目录 / 受限 ACL）下，
+/// 沙箱进程无法访问 `chrome.exe`：日志出现
+/// `sandbox_win.cc: Sandbox cannot access executable ... (0x5)`、`Network service crashed`，
+/// 窗口标题只显示 Chromium 用 `_` 代替 `://` 的 URL（如 `www.guangyapan.com_/device`），
+/// 页面全黑。登录内核只加载已知网盘登录页、使用独立临时配置，故 Windows 下关闭沙箱并加
+/// `--test-type` 去掉「不受支持的命令行标记」提示条。
+fn login_sandbox_compat_flags() -> Vec<String> {
+    if cfg!(windows) {
+        vec!["--no-sandbox".into(), "--test-type".into()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// 该网盘登录后必须取到的 Cookie 键（用于判断「用户已登录完成」）。
 pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
     match kind {
@@ -345,6 +359,7 @@ pub fn run_device_window(
             "--deny-permission-prompts".to_string(),
             "--disable-notifications".to_string(),
         ])
+        .args(login_sandbox_compat_flags())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1074,6 +1089,7 @@ DialMediaRouteProvider,GlobalMediaControls,HardwareMediaKeyHandling,CalculateNat
 LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                 .to_string(),
         ])
+        .args(login_sandbox_compat_flags())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1384,7 +1400,12 @@ mod tests {
             return;
         };
         // 注意：本机 DISPLAY 可能是「已设置但为空」，不能只看 is_some
-        let has_display = std::env::var("DISPLAY").map(|v| !v.trim().is_empty()).unwrap_or(false);
+        // Windows 不需要 X11 DISPLAY：直接启动原生 Chromium 即可（此前这里误判导致
+        // 本机 Windows 真内核测试总被跳过，登录内核缺失也就一直没被测出来）。
+        let has_display = cfg!(windows)
+            || std::env::var("DISPLAY")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
         let has_xvfb = Command::new("xvfb-run")
             .arg("--help")
             .stdout(Stdio::null())

@@ -167,6 +167,17 @@ pub struct StreamStats {
     pub consecutive_failures: u64,
 }
 
+/// 当前代理会话的磁盘缓存快照（供 AI 字幕等后台任务复用已下载块，不再重复走网络）。
+#[derive(Debug, Clone)]
+pub struct CacheSnapshot {
+    /// 稀疏数据文件：完整文件布局，已完成的块写入对应偏移。
+    pub data_path: PathBuf,
+    pub total: u64,
+    pub chunk_bytes: u64,
+    /// 下标 = 块号；true = 已完整落盘可用。
+    pub ready: Vec<bool>,
+}
+
 /// 本地流代理。
 pub struct StreamProxy {
     config: StreamConfig,
@@ -257,6 +268,12 @@ impl StreamProxy {
     /// 取流统计（未打开的 token 返回 None）。
     pub fn stats(&self, token: &str) -> Option<StreamStats> {
         self.inner.get().and_then(|inner| inner.stats(token))
+    }
+
+    /// 读取某个播放会话的缓存块就绪情况（AI 字幕在线音频抽取用）。
+    pub fn cache_snapshot(&self, token: &str) -> Option<CacheSnapshot> {
+        let inner = self.inner.get()?;
+        inner.cache_snapshot(token)
     }
 
     /// 关闭流（停止预读、释放缓存项引用；缓存文件保留给下次命中）。

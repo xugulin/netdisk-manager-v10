@@ -31,6 +31,24 @@ if (-not (Test-Path $bin)) { throw "构建产物不存在：$bin" }
 Write-Host "==> 产物：$bin" -ForegroundColor Green
 Get-Item $bin | Format-List Length, FullName
 
+# 播放器运行时（libmpv + 依赖 DLL + ANGLE）必须与 exe 同级的「播放器运行时\」。
+# 缺了它真实引擎加载失败，视频只会停在「真实播放引擎不可用」/ 过去更糟：悄悄播演示画面。
+$runtimeSrc = Join-Path $root "播放器运行时"
+function Publish-PlayerRuntime([string]$destExeDir) {
+  if (-not (Test-Path -LiteralPath $runtimeSrc -PathType Container)) {
+    Write-Host "==> 警告：未找到 播放器运行时\ —— 缺 libmpv 时视频无法真实播放（不会再回退演示画面）。" -ForegroundColor Yellow
+    Write-Host "    可用 .github/workflows/player-windows.yml 构建，或把含 libmpv-2.dll 及其依赖的 播放器运行时\ 放到仓库根目录。" -ForegroundColor Yellow
+    return
+  }
+  New-Item -ItemType Directory -Force -Path $destExeDir | Out-Null
+  $dst = Join-Path $destExeDir "播放器运行时"
+  if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
+  Copy-Item -LiteralPath $runtimeSrc -Destination $dst -Recurse -Force
+  Write-Host "==> 已随 exe 放置播放器运行时：$dst" -ForegroundColor Green
+}
+# 直接运行 target\<mode>\网盘管理.exe（README 的从源码构建流程）也要能找到随包运行时
+Publish-PlayerRuntime (Split-Path -Parent $bin)
+
 if ($Portable) {
   $out = Join-Path $root "出\网盘管理-win64"
   # 先打包到临时目录再整体替换：不能直接删 $out（里面可能有用户 数据\：账号/日志/下载）
@@ -60,6 +78,8 @@ if ($Portable) {
   } else {
     Write-Host "==> 提示：未找到 登录内核\，登录窗口不可用；先跑 .\scripts\fetch-login-chromium.ps1" -ForegroundColor Yellow
   }
+  # 播放器运行时（没有它绿色版只能播演示画面 —— v1.0.2 发行包就漏了这一步）
+  Publish-PlayerRuntime $out
   # 绿色版标记：数据写在 exe 旁（U 盘/解压即用）
   New-Item -ItemType File -Path (Join-Path $out "portable") | Out-Null
   # 保留用户数据目录

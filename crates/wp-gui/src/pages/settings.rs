@@ -186,6 +186,32 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         ui.checkbox(&mut d.resume, "");
                         widgets::hint(ui, &t, "中断后保留 .part 文件，下次续传");
                         ui.end_row();
+                        ui.label(RichText::new("aria2 加速").size(12.5).color(t.text));
+                        ui.checkbox(&mut d.aria2, "");
+                        widgets::hint(
+                            ui,
+                            &t,
+                            "云盘下载走 aria2c 多连接加速；未安装时自动下载官方 aria2（约 2.4MB），失败回退内置下载器",
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("aria2 连接数").size(12.5).color(t.text));
+                        ui.add(
+                            egui::DragValue::new(&mut d.aria2_connections).range(1..=16),
+                        );
+                        widgets::hint(
+                            ui,
+                            &t,
+                            "--split / --max-connection-per-server；非会员限速时可试 8~16",
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("aria2c 路径").size(12.5).color(t.text));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut d.aria2_path)
+                                .desired_width(300.0)
+                                .hint_text("留空 = 自动探测 / 自动下载"),
+                        );
+                        widgets::hint(ui, &t, "也可设环境变量 WP_ARIA2C");
+                        ui.end_row();
                     });
             });
 
