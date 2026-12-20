@@ -21,6 +21,8 @@
 mod control;
 mod engine;
 mod aria2;
+pub mod legal;
+pub mod bt;
 pub mod plan;
 mod store;
 

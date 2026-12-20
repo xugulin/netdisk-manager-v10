@@ -666,6 +666,11 @@ pub struct App {
     pub page: Page,
     pub browse: HashMap<String, BrowseState>,
     pub transfer: TransferEngine,
+    /// 合法替代 / BT 无界面核心任务（与普通传输解耦，传输页展示、可播放）
+    pub bt: wp_transfer::bt::BtManager,
+    pub bt_input: String,
+    pub bt_expected_sha256: String,
+    pub tracker_status: Arc<Mutex<String>>,
     pub guard: Arc<Mutex<GuardManager>>,
     pub theme: Theme,
     pub applied_theme: String,
@@ -753,6 +758,21 @@ pub struct SettingsDraft {
     pub aria2: bool,
     pub aria2_connections: usize,
     pub aria2_path: String,
+    pub content_first: bool,
+    pub legal_mirrors: bool,
+    pub legal_other_drives: bool,
+    pub legal_ipfs_webseed: bool,
+    pub bt_aria2: bool,
+    pub bt_libtorrent: bool,
+    pub bt_trackers: bool,
+    pub bt_trackers_mode: String,
+    pub bt_trackers_update_hours: u32,
+    pub bt_max_peers: usize,
+    pub bt_listen_port: u16,
+    pub bt_seed_time_min: u32,
+    pub bt_python: String,
+    pub ipfs_gateway: String,
+    pub mirror_urls_text: String,
     pub theme: String,
     pub font_path: String,
     pub download_dir: String,
@@ -829,6 +849,7 @@ impl App {
         )));
         // 传输引擎
         let download_dir = cfg.resolved_download_dir(&paths);
+        let bt_download_dir = download_dir.clone();
         let options = EngineOptions {
             transfer: cfg.transfer.clone(),
             download: cfg.download.clone(),
@@ -841,6 +862,17 @@ impl App {
         let mut transfer = TransferEngine::new(options);
         transfer.set_runtime(rt.clone());
         transfer.load();
+        // 合法替代 / 无界面 BT 核心（与普通传输解耦）
+        let bt = wp_transfer::bt::BtManager::new(
+            cfg.download.clone(),
+            paths.root.clone(),
+            bt_download_dir,
+        );
+        bt.set_runtime(rt.clone());
+        let loaded_bt = bt.load();
+        if loaded_bt > 0 {
+            wp_core::log_info!("BT", "已加载 {} 条 BT 历史任务（未完成的已标为取消）", loaded_bt);
+        }
         // 网盘实例
         let mut drives = Vec::new();
         for dcfg in cfg.drives.clone() {
@@ -921,6 +953,10 @@ impl App {
             page,
             browse: HashMap::new(),
             transfer,
+            bt,
+            bt_input: String::new(),
+            bt_expected_sha256: String::new(),
+            tracker_status: Arc::new(Mutex::new("XIU2 trackers：尚未更新（首次 BT 任务会自动获取）".into())),
             guard,
             theme,
             applied_theme: String::new(),
@@ -2206,6 +2242,26 @@ impl App {
         self.cfg.download.aria2 = d.aria2;
         self.cfg.download.aria2_connections = d.aria2_connections.clamp(1, 16);
         self.cfg.download.aria2_path = d.aria2_path.clone();
+        self.cfg.download.content_first = d.content_first;
+        self.cfg.download.legal_mirrors = d.legal_mirrors;
+        self.cfg.download.legal_other_drives = d.legal_other_drives;
+        self.cfg.download.legal_ipfs_webseed = d.legal_ipfs_webseed;
+        self.cfg.download.bt_aria2 = d.bt_aria2;
+        self.cfg.download.bt_libtorrent = d.bt_libtorrent;
+        self.cfg.download.bt_trackers = d.bt_trackers;
+        self.cfg.download.bt_trackers_mode = if d.bt_trackers_mode == "best" { "best".into() } else { "all".into() };
+        self.cfg.download.bt_trackers_update_hours = d.bt_trackers_update_hours.clamp(1, 24 * 30);
+        self.cfg.download.bt_max_peers = d.bt_max_peers.clamp(16, 2000);
+        self.cfg.download.bt_listen_port = d.bt_listen_port.clamp(1024, 65535);
+        self.cfg.download.bt_seed_time_min = d.bt_seed_time_min.min(24 * 60);
+        self.cfg.download.bt_python = d.bt_python.trim().to_string();
+        self.cfg.download.ipfs_gateway = d.ipfs_gateway.trim().to_string();
+        self.cfg.download.mirror_urls = d
+            .mirror_urls_text
+            .lines()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         self.cfg.ui.theme = d.theme.clone();
         self.cfg.ui.font_path = d.font_path.clone();
         self.cfg.download_dir = d.download_dir.clone();
@@ -2215,8 +2271,10 @@ impl App {
         self.theme = theme::by_name(&d.theme);
         self.transfer
             .update_config(self.cfg.transfer.clone(), self.cfg.download.clone());
+        self.bt.update_config(&self.cfg.download);
         self.transfer
             .set_download_dir(self.cfg.resolved_download_dir(&self.paths));
+        self.bt.set_download_dir(self.cfg.resolved_download_dir(&self.paths));
         let guard_save_error = {
             let mut g = match self.guard.lock() {
                 Ok(g) => g,
@@ -2231,6 +2289,44 @@ impl App {
         }
         self.save_config();
         self.toast(ToastKind::Success, "设置已保存");
+    }
+
+    /// 手动更新 XIU2/TrackersListCollection trackers（后台执行，状态写入 `tracker_status`）。
+    pub fn spawn_tracker_update(&mut self) {
+        let dir = self.paths.root.join("工具").join("trackers");
+        let status = self.tracker_status.clone();
+        let ectx = self.ctx.clone();
+        if let Ok(mut s) = status.lock() {
+            *s = "正在获取 XIU2 trackers…".into();
+        }
+        let mode = self.cfg.download.bt_trackers_mode.clone();
+        let Some(rt) = self.rt.clone() else {
+            if let Ok(mut s) = status.lock() { *s = "未设置运行时，无法更新 trackers".into(); }
+            return;
+        };
+        rt.spawn(async move {
+            let msg = match reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(25))
+                .user_agent("wp-trackers/1.0 (XIU2 TrackersListCollection)")
+                .build()
+            {
+                Ok(c) => match wp_transfer::legal::update_trackers(&c, &dir).await {
+                    Ok(set) => format!(
+                        "已更新 XIU2 trackers：best {} 个 / all {} 个（{}）",
+                        set.best.len(),
+                        set.all.len(),
+                        if mode == "best" { "当前使用 best" } else { "当前使用 all" }
+                    ),
+                    Err(e) => format!("更新 trackers 失败：{e}"),
+                },
+                Err(e) => format!("创建 HTTP 客户端失败：{e}"),
+            };
+            if let Ok(mut s) = status.lock() { *s = msg.clone(); }
+            wp_core::log_info!("BT", "{}", msg);
+            if let Some(ctx) = ectx {
+                ctx.request_repaint();
+            }
+        });
     }
 
     // ───────────── 事件处理 ─────────────
@@ -2906,6 +3002,21 @@ pub fn settings_from_config(cfg: &AppConfig) -> SettingsDraft {
         aria2: cfg.download.aria2,
         aria2_connections: cfg.download.aria2_connections,
         aria2_path: cfg.download.aria2_path.clone(),
+        content_first: cfg.download.content_first,
+        legal_mirrors: cfg.download.legal_mirrors,
+        legal_other_drives: cfg.download.legal_other_drives,
+        legal_ipfs_webseed: cfg.download.legal_ipfs_webseed,
+        bt_aria2: cfg.download.bt_aria2,
+        bt_libtorrent: cfg.download.bt_libtorrent,
+        bt_trackers: cfg.download.bt_trackers,
+        bt_trackers_mode: cfg.download.bt_trackers_mode.clone(),
+        bt_trackers_update_hours: cfg.download.bt_trackers_update_hours,
+        bt_max_peers: cfg.download.bt_max_peers,
+        bt_listen_port: cfg.download.bt_listen_port,
+        bt_seed_time_min: cfg.download.bt_seed_time_min,
+        bt_python: cfg.download.bt_python.clone(),
+        ipfs_gateway: cfg.download.ipfs_gateway.clone(),
+        mirror_urls_text: cfg.download.mirror_urls.join("\n"),
         theme: cfg.ui.theme.clone(),
         font_path: cfg.ui.font_path.clone(),
         download_dir: cfg.download_dir.clone(),

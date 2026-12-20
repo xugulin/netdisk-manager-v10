@@ -6,12 +6,17 @@ use crate::widgets;
 use egui::{Color32, RichText, Sense, Stroke, Ui, Vec2};
 use std::path::{Path, PathBuf};
 use wp_core::model::{TaskKind, TaskState, TransferTask};
+use wp_transfer::bt::{BtState, BtTask};
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let t = app.theme;
     let tasks = app.transfer_snapshot.clone();
     let stats = app.transfer_stats;
     let mut actions: Vec<Act> = Vec::new();
+
+    // ── 合法替代 / 无界面 BT 核心（磁力/种子；与普通网盘传输解耦）
+    show_bt_panel(app, ui, &t, &mut actions);
+    ui.add_space(8.0);
 
     // ── 统计卡片
     ui.horizontal(|ui| {
@@ -383,6 +388,110 @@ enum Act {
     OpenDownloadDir,
     OpenLocal(String),
     PlayLocal(String),
+    BtAdd,
+    BtCancel(String),
+    BtRemove(String),
+    BtClearFinished,
+    BtPlay(String),
+    BtOpen(String),
+    BtUpdateTrackers,
+}
+
+/// 传输页顶部：BT（magnet/.torrent）输入、无界面核心任务、Trackers 状态、播放已下载文件。
+fn show_bt_panel(app: &mut App, ui: &mut Ui, t: &Theme, actions: &mut Vec<Act>) {
+    let bt_tasks = app.bt.tasks();
+    let status_text = app.tracker_status.lock().map(|g| g.clone()).unwrap_or_default();
+    widgets::section_title(ui, t, "BT 下载（libtorrent 无界面核心 / aria2 扩展 · 仅合法自有或开放许可内容）");
+    ui.add_space(3.0);
+    widgets::card(ui, t, |ui| {
+        let mut add_clicked = false;
+        let mut update_clicked = false;
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.bt_input)
+                    .desired_width(470.0)
+                    .hint_text("magnet:?xt=... 或 .torrent 文件绝对路径"),
+            );
+            if ui.button("＋ 添加 BT").clicked() { add_clicked = true; }
+            if ui.button("⟳ 更新 XIU2 Trackers").clicked() { update_clicked = true; }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("期望 SHA-256（可选，主文件）").size(11.5).color(t.text_weak));
+            ui.add(
+                egui::TextEdit::singleline(&mut app.bt_expected_sha256)
+                    .desired_width(330.0)
+                    .hint_text("留空 = 记录内容指纹；填写则严格比对，不一致判失败"),
+            );
+            ui.label(RichText::new(status_text).size(11.0).color(t.text_weak));
+        });
+        widgets::hint(
+            ui,
+            t,
+            "引擎：libtorrent（优先，qBittorrent 同款内核，需 Python + pip install libtorrent；自动回退 aria2 BT）；trackers 自动从 XIU2/TrackersListCollection 获取更新",
+        );
+        if add_clicked { actions.push(Act::BtAdd); }
+        if update_clicked { actions.push(Act::BtUpdateTrackers); }
+        if bt_tasks.is_empty() {
+            widgets::hint(ui, t, "还没有 BT 任务。磁力/种子只接受用户主动提供；不内置搜索、不下载版权不明副本。");
+        } else {
+            ui.add_space(4.0);
+            for task in bt_tasks.iter() {
+                bt_row(ui, t, task, actions);
+            }
+            ui.horizontal(|ui| {
+                if ui.small_button("清除已结束 BT 任务").clicked() { actions.push(Act::BtClearFinished); }
+                widgets::hint(ui, t, "完成后的视频可在本行「▶ 播放」直接进播放器；文件位于 下载目录/BT/<任务id>");
+            });
+        }
+    });
+}
+
+fn bt_row(ui: &mut Ui, t: &Theme, task: &BtTask, actions: &mut Vec<Act>) {
+    ui.horizontal(|ui| {
+        let state_color = match task.state {
+            BtState::Running => t.accent,
+            BtState::Queued => t.warning,
+            BtState::Done => t.success,
+            BtState::Failed => t.error,
+            BtState::Canceled => t.text_weak,
+        };
+        ui.label(RichText::new(format!("BT · {}", task.name)).size(12.5).color(t.text));
+        ui.label(RichText::new(task.state.label()).size(11.5).color(state_color));
+        ui.add(egui::ProgressBar::new(task.progress()).desired_width(150.0).show_percentage());
+        ui.label(RichText::new(format!("{:.1}%", task.progress() * 100.0)).size(11.5).color(t.text_weak));
+        ui.label(RichText::new(wp_core::util::format_speed(task.speed)).size(11.5).color(t.text_weak));
+        ui.label(RichText::new(format!("P{} / S{}", task.peers, task.seeds)).size(11.0).color(t.text_weak));
+        if !task.engine.is_empty() { ui.label(RichText::new(format!("引擎 {} ", task.engine)).size(10.5).color(t.text_weak)); }
+        if task.state == BtState::Running || task.state == BtState::Queued {
+            if ui.small_button("取消").clicked() { actions.push(Act::BtCancel(task.id.clone())); }
+        } else {
+            if task.state == BtState::Done {
+                if let Some(p) = task.playable_path() {
+                    if ui.small_button("▶ 播放").clicked() {
+                        actions.push(Act::BtPlay(p.to_string_lossy().to_string()));
+                    }
+                }
+                if let Some(p) = task.open_target() {
+                    if ui.small_button("打开").clicked() { actions.push(Act::BtOpen(p.to_string_lossy().to_string())); }
+                }
+            }
+            if ui.small_button("移除").clicked() { actions.push(Act::BtRemove(task.id.clone())); }
+        }
+    });
+    if task.state == BtState::Failed && !task.error.is_empty() {
+        ui.label(RichText::new(format!("失败原因：{}", task.error)).size(11.0).color(t.error));
+    }
+    let mut notes: Vec<String> = Vec::new();
+    if !task.note.is_empty() { notes.push(task.note.clone()); }
+    if task.verified {
+        notes.push(format!(
+            "内容一致优先：{}",
+            if task.content_sha256.is_empty() { "已记录".to_string() } else { format!("SHA-256 {}… 已记录/校验", &task.content_sha256[..task.content_sha256.len().min(16)]) }
+        ));
+    }
+    if !notes.is_empty() {
+        ui.label(RichText::new(notes.join("；")).size(10.5).color(t.text_weak));
+    }
 }
 
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -482,7 +591,30 @@ fn apply(app: &mut App, act: Act) {
         Act::PlayLocal(path) => {
             app.open_player_local_file(PathBuf::from(path));
         }
+        Act::BtAdd => {
+            let src = app.bt_input.trim().to_string();
+            let exp = app.bt_expected_sha256.trim().to_string();
+            match app.bt.enqueue(&src, None, if exp.is_empty() { None } else { Some(exp) }) {
+                Ok(id) => {
+                    app.bt_input.clear();
+                    app.bt_expected_sha256.clear();
+                    app.toast(ToastKind::Success, format!("已加入 BT 任务 {id}（无界面核心）"));
+                }
+                Err(e) => app.toast(ToastKind::Error, format!("添加 BT 任务失败：{e}")),
+            }
+        }
+        Act::BtCancel(id) => app.bt.cancel(&id),
+        Act::BtRemove(id) => app.bt.remove(&id),
+        Act::BtClearFinished => app.bt.clear_finished(),
+        Act::BtPlay(path) => app.open_player_local_file(PathBuf::from(path)),
+        Act::BtOpen(path) => {
+            if let Err(e) = wp_core::paths::open_path(Path::new(&path)) {
+                app.toast(ToastKind::Error, format!("打开失败：{e}"));
+            }
+        }
+        Act::BtUpdateTrackers => app.spawn_tracker_update(),
     }
     app.tick_transfers(true);
     app.transfer.save();
+    app.bt.save();
 }

@@ -5335,6 +5335,7 @@ name = "wp-cli"
 version = "1.0.6"
 dependencies = [
  "base64 0.22.1",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
@@ -5345,6 +5346,7 @@ dependencies = [
  "wp-drive-quark",
  "wp-drive-xunlei",
  "wp-stream",
+ "wp-transfer",
 ]
 
 [[package]]
@@ -5582,6 +5584,7 @@ version = "1.0.6"
 dependencies = [
  "async-trait",
  "chrono",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

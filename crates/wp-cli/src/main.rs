@@ -435,7 +435,138 @@ async fn dispatch(drive: &Arc<dyn Drive>, cmd: &str, args: &[String]) -> i32 {
             },
             None => usage("probe-range 需要远端路径，例如：probe-range /目录/视频.mp4"),
         },
+        "trackers-update" => cmd_trackers_update(args).await,
+        "trackers-show" => cmd_trackers_show(args).await,
+        "content-verify" => cmd_content_verify(args).await,
+        "bt-download" => cmd_bt_download(args).await,
         other => usage(&format!("未知命令：{other}（--help 看用法）")),
+    }
+}
+
+/// 从 XIU2/TrackersListCollection 更新 best/all trackers 缓存。
+async fn cmd_trackers_update(_args: &[String]) -> i32 {
+    let paths = Paths::detect();
+    let dir = paths.root.join("工具").join("trackers");
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .user_agent("wp-cli-trackers/1.0 (XIU2 TrackersListCollection)")
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return fail(format!("创建 HTTP 客户端失败：{e}")),
+    };
+    match wp_transfer::legal::update_trackers(&client, &dir).await {
+        Ok(set) => print_json(&serde_json::json!({
+            "ok": true,
+            "best": set.best.len(),
+            "all": set.all.len(),
+            "updated_at": set.updated_at,
+            "sources": set.sources,
+            "dir": dir.to_string_lossy(),
+            "best_sample": set.best.iter().take(3).collect::<Vec<_>>(),
+            "all_sample": set.all.iter().take(3).collect::<Vec<_>>(),
+        })),
+        Err(e) => fail(format!("更新 XIU2 trackers 失败：{e}")),
+    }
+}
+
+async fn cmd_trackers_show(_args: &[String]) -> i32 {
+    let paths = Paths::detect();
+    let dir = paths.root.join("工具").join("trackers");
+    let best = wp_transfer::legal::load_trackers(&dir, "best");
+    let all = wp_transfer::legal::load_trackers(&dir, "all");
+    let meta = std::fs::read_to_string(dir.join("meta.json")).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    print_json(&serde_json::json!({"dir": dir.to_string_lossy(), "best": best.len(), "all": all.len(), "meta": meta}))
+}
+
+async fn cmd_content_verify(args: &[String]) -> i32 {
+    let Some(file) = args.first() else { return usage("content-verify <本地文件> [--sha256 <期望>]"); };
+    let mut expected: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--sha256" {
+            i += 1; expected = args.get(i).cloned();
+        }
+        i += 1;
+    }
+    let path = PathBuf::from(file);
+    let result = if let Some(exp) = expected {
+        wp_transfer::legal::verify_sha256(&path, &exp)
+    } else {
+        wp_transfer::legal::fingerprint_file(&path)
+    };
+    match result {
+        Ok(fp) => {
+            let sidecar = wp_transfer::legal::sidecar_path(&path);
+            let index = Paths::detect().root.join("内容索引.jsonl");
+            let _ = wp_transfer::legal::write_sidecar(&path, &fp, "cli:content-verify");
+            let _ = wp_transfer::legal::append_content_index(&index, &fp, &path, "cli:content-verify");
+            print_json(&serde_json::json!({"ok": true, "path": path.to_string_lossy(), "fingerprint": fp, "sidecar": sidecar.to_string_lossy(), "index": index.to_string_lossy()}))
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// 添加并等待一个 BT 任务（magnet 或 .torrent）；输出最终任务 JSON。
+async fn cmd_bt_download(args: &[String]) -> i32 {
+    let Some(source) = args.first() else {
+        return usage("bt-download <magnet|.torrent> [--dir <目录>] [--expected-sha256 <hex>] [--engine auto|libtorrent|aria2] [--timeout-sec N]");
+    };
+    let mut dir: Option<PathBuf> = None;
+    let mut expected: Option<String> = None;
+    let mut engine = "auto".to_string();
+    let mut timeout_sec = 3600u64;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => { i += 1; dir = args.get(i).map(PathBuf::from); }
+            "--expected-sha256" => { i += 1; expected = args.get(i).cloned(); }
+            "--engine" => { i += 1; if let Some(v) = args.get(i) { engine = v.clone(); } }
+            "--timeout-sec" => { i += 1; timeout_sec = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(3600); }
+            _ => {}
+        }
+        i += 1;
+    }
+    let paths = Paths::detect();
+    let mut cfg = AppConfig::load(&paths.config_file());
+    match engine.as_str() {
+        "aria2" => { cfg.download.bt_aria2 = true; cfg.download.bt_libtorrent = false; }
+        "libtorrent" => { cfg.download.bt_libtorrent = true; cfg.download.bt_aria2 = false; }
+        "auto" => {}
+        other => return usage(&format!("--engine 只接受 auto|libtorrent|aria2，收到 {other}")),
+    }
+    let save_root = dir.clone().unwrap_or_else(|| cfg.resolved_download_dir(&paths));
+    let mgr = wp_transfer::bt::BtManager::new(cfg.download.clone(), paths.root.clone(), save_root);
+    mgr.set_runtime(tokio::runtime::Handle::current());
+    let id = match mgr.enqueue(source, dir, expected) {
+        Ok(id) => id,
+        Err(e) => return fail(e),
+    };
+    eprintln!("BT 任务已创建：{id}");
+    let started = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let tasks = mgr.tasks();
+        let Some(t) = tasks.iter().find(|t| t.id == id) else { return fail("BT 任务消失"); };
+        if t.state.is_finished() {
+            let ok = t.state == wp_transfer::bt::BtState::Done;
+            let _ = print_json(t);
+            return if ok { 0 } else { 1 };
+        }
+        if started.elapsed().as_secs() >= timeout_sec {
+            mgr.cancel(&id);
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if mgr.tasks().iter().any(|x| x.id == id && x.state.is_finished()) { break; }
+            }
+            eprintln!("ERROR: BT 任务超时（{timeout_sec}s），已请求取消");
+            if let Some(t) = mgr.tasks().iter().find(|x| x.id == id) {
+                let _ = print_json(t);
+            }
+            return 1;
+        }
+        eprintln!("BT {}：{} {:.1}% {} peers={} seeds={} engine={}", t.id, t.state.label(), t.progress() * 100.0, wp_core::util::format_speed(t.speed), t.peers, t.seeds, t.engine);
     }
 }
 
@@ -696,6 +827,11 @@ fn print_help() {
   search <关键词> [目录]           搜索
   link <远端路径>                 取下载直链
   probe-range <远端路径>          探测直链 HEAD/Range 能力（M0-E1，输出 JSON）
+  trackers-update                 从 XIU2/TrackersListCollection 更新 best/all trackers 缓存
+  trackers-show                   查看当前 trackers 缓存数量/元数据
+  content-verify <本地文件> [--sha256 <期望>]  内容指纹/内容一致性校验（SHA-256/MD5/快速）
+  bt-download <magnet|.torrent> [--dir 目录] [--expected-sha256 期望] [--engine auto|libtorrent|aria2] [--timeout-sec N]
+                                  合法 BT 下载（libtorrent 无界面核心优先 / aria2 回退；仅自有/开放内容）
   upload <本地文件> <远端目录> [--name 名字]
   download <远端路径> <本地路径>
   share <路径...> [--days N] [--password P]

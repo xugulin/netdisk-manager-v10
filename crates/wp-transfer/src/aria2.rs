@@ -17,6 +17,7 @@ use std::time::Duration;
 use wp_core::model::ProgressFn;
 use wp_core::{Error, Result};
 use wp_net::download::{download, DownloadRequest};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 /// aria2 官方 Windows 64 位发布包（固定版本 + 固定 URL；约 2.4 MB）。
 const ARIA2_VERSION: &str = "1.37.0";
@@ -318,6 +319,197 @@ pub async fn run_aria2_download(
             return Ok(done);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// aria2 BT 任务进度（解析 `--summary-interval=1` 的输出）。
+#[derive(Debug, Clone, Default)]
+pub struct Aria2BtProgress {
+    pub done: u64,
+    pub total: u64,
+    pub rate: f64,
+    pub peers: u32,
+    pub seeds: u32,
+    pub progress: f64,
+}
+
+/// aria2 BT 下载参数（`.torrent` / magnet）。
+#[derive(Debug, Clone)]
+pub struct Aria2BtOptions {
+    pub save_dir: PathBuf,
+    pub trackers: Vec<String>,
+    pub max_peers: usize,
+    pub listen_port: u16,
+    pub seed_time_min: u32,
+    pub limit_bps: u64,
+}
+
+fn parse_size_token(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let n: f64 = num.parse().ok()?;
+    let mult = match unit {
+        "B" | "b" => 1.0,
+        "KiB" | "kB" | "KB" => 1024.0,
+        "MiB" | "MB" => 1024.0 * 1024.0,
+        "GiB" | "GB" => 1024.0 * 1024.0 * 1024.0,
+        "TiB" | "TB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((n * mult) as u64)
+}
+
+/// 解析 aria2c 的 BitTorrent summary 行，例如：
+/// `[#c66a44 86MiB/758MiB(11%) CN:17 SD:12 DL:8.7MiB ETA:1m16s]`。
+pub fn parse_aria2_bt_summary(line: &str) -> Option<Aria2BtProgress> {
+    let l = line.trim();
+    if !l.starts_with("[#") || !l.contains('%') { return None; }
+    let tokens: Vec<&str> = l.split_whitespace().collect();
+    let mut p = Aria2BtProgress::default();
+    let mut got = false;
+    for t in &tokens {
+        if let Some(rest) = t.strip_prefix("CN:") {
+            p.peers = rest.trim_end_matches(']').parse().unwrap_or(0);
+            got = true;
+        } else if let Some(rest) = t.strip_prefix("SD:") {
+            p.seeds = rest.trim_end_matches(']').parse().unwrap_or(0);
+            got = true;
+        } else if let Some(rest) = t.strip_prefix("DL:") {
+            p.rate = parse_size_token(rest.trim_end_matches(']')).map(|b| b as f64).unwrap_or(0.0);
+            got = true;
+        } else if t.contains('/') && t.contains('(') && t.contains('%') {
+            let clean = t.trim_end_matches(']').split('(').next().unwrap_or(t);
+            let mut parts = clean.split('/');
+            if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                if let (Some(done), Some(total)) = (parse_size_token(a), parse_size_token(b)) {
+                    p.done = done; p.total = total; got = true;
+                    if total > 0 {
+                        p.progress = (done as f64 / total as f64).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            if let Some(pct) = t.split('(').nth(1).and_then(|x| x.split('%').next()) {
+                if let Ok(v) = pct.parse::<f64>() { p.progress = (v / 100.0).clamp(0.0, 1.0); got = true; }
+            }
+        }
+    }
+    got.then_some(p)
+}
+
+/// 用 aria2c 下载 BitTorrent 任务（`.torrent` 文件路径或 `magnet:` URI）。
+///
+/// 与 qBittorrent 的差异见 docs；这里直接走 aria2 的 `--bt-*` 能力：
+/// DHT、LPD、PEX、XIU2 trackers、最大 peers、监听端口、上传/下载限速、做种时间。
+/// `on_progress` 每次收到新进度回调；`should_stop` 返回 true 时杀掉 aria2c 并返回 Canceled。
+pub async fn run_aria2_bt(
+    aria2c: &Path,
+    source: &str,
+    opts: &Aria2BtOptions,
+    mut on_progress: impl FnMut(Aria2BtProgress) + Send,
+    should_stop: impl Fn() -> bool,
+) -> Result<Aria2BtProgress> {
+    tokio::fs::create_dir_all(&opts.save_dir)
+        .await
+        .map_err(|e| Error::other(format!("创建 BT 保存目录失败：{e}")))?;
+    let mut cmd = tokio::process::Command::new(aria2c);
+    cmd.arg(format!("--dir={}", opts.save_dir.display()));
+    cmd.arg("--continue=true");
+    cmd.arg("--auto-file-renaming=true");
+    cmd.arg("--allow-overwrite=false");
+    cmd.arg("--file-allocation=none");
+    // notice 才会周期输出 BitTorrent summary（CN/SD/DL），供 BtManager 解析进度
+    cmd.arg("--console-log-level=notice");
+    cmd.arg("--summary-interval=1");
+    cmd.arg("--download-result=hide");
+    cmd.arg("--enable-color=false");
+    cmd.arg("--follow-torrent=mem");
+    cmd.arg("--bt-save-metadata=true");
+    cmd.arg("--enable-dht=true");
+    cmd.arg("--bt-enable-lpd=true");
+    cmd.arg("--enable-peer-exchange=true");
+    if opts.max_peers > 0 {
+        cmd.arg(format!("--bt-max-peers={}", opts.max_peers.clamp(16, 2000)));
+    }
+    cmd.arg(format!("--listen-port={}", opts.listen_port.clamp(1024, 65535)));
+    cmd.arg(format!("--seed-time={}", opts.seed_time_min));
+    cmd.arg("--bt-stop-timeout=0");
+    if opts.limit_bps > 0 {
+        cmd.arg(format!("--max-overall-download-limit={}", opts.limit_bps));
+    }
+    let trackers: Vec<&str> = opts.trackers.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if !trackers.is_empty() {
+        cmd.arg(format!("--bt-tracker={}", trackers.join(",")));
+    }
+    cmd.arg(source);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    cmd.kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Error::other(format!("启动 aria2c BT 失败（{}）：{e}", aria2c.display())))?;
+    let stdout = child.stdout.take().ok_or_else(|| Error::other("无法读取 aria2c BT 输出"))?;
+    let mut lines = BufReader::new(stdout).lines();
+    let mut last = Aria2BtProgress::default();
+    let mut last_line = String::new();
+    let started = std::time::Instant::now();
+    loop {
+        if should_stop() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(Error::Canceled("用户取消/暂停 BT 下载".into()));
+        }
+        match tokio::time::timeout(Duration::from_millis(250), lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                last_line = line.clone();
+                if let Some(p) = parse_aria2_bt_summary(&line) {
+                    last = p;
+                    on_progress(last.clone());
+                }
+            }
+            Ok(Ok(None)) => {
+                let status = child.wait().await.map_err(|e| Error::other(format!("等待 aria2c BT 失败：{e}")))?;
+                if !status.success() {
+                    return Err(Error::other(format!(
+                        "aria2c BT 下载失败（退出码 {:?}）：{}",
+                        status.code(),
+                        last_line.chars().take(200).collect::<String>()
+                    )));
+                }
+                return Ok(last);
+            }
+            Ok(Err(e)) => return Err(Error::other(format!("读取 aria2c BT 输出失败：{e}"))),
+            Err(_) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    // stdout 可能在退出后还有末尾行；再短暂排空
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                    while tokio::time::Instant::now() < deadline {
+                        match tokio::time::timeout(Duration::from_millis(100), lines.next_line()).await {
+                            Ok(Ok(Some(line))) => {
+                                last_line = line.clone();
+                                if let Some(p) = parse_aria2_bt_summary(&line) { last = p; on_progress(last.clone()); }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if !status.success() {
+                        return Err(Error::other(format!(
+                            "aria2c BT 下载失败（退出码 {:?}）：{}",
+                            status.code(),
+                            last_line.chars().take(200).collect::<String>()
+                        )));
+                    }
+                    let _ = started;
+                    return Ok(last);
+                }
+            }
+        }
     }
 }
 

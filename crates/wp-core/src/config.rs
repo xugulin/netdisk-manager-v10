@@ -105,6 +105,55 @@ pub struct DownloadConfig {
     /// aria2c 可执行文件路径（空 = 自动探测 / 首次使用时自动下载官方版）
     #[serde(default)]
     pub aria2_path: String,
+
+    // ── 内容一致优先 / 合法替代来源（2026-12-21 研究落地）──
+    /// 内容一致优先：下载/传输完成后自动计算 SHA-256/MD5/快速指纹、写 `.wpmeta.json` 侧车并记入内容索引；
+    /// 任一校验失败或无法读取时把任务标失败，避免“看起来下载完成但内容不一致”。
+    #[serde(default = "default_true")]
+    pub content_first: bool,
+    /// 官方开放镜像 / WebSeed：合法自备镜像 URL（`mirror_urls`，也支持 `ipfs://CID`）；
+    /// BT 任务会作为 WebSeed 交给 libtorrent。不是公网盗版资源搜索。
+    #[serde(default = "default_true")]
+    pub legal_mirrors: bool,
+    /// 其他网盘（夸克/光鸭/迅雷等）作为合法来源：控制“内容一致优先”场景下允许跨网盘同名/同大小候选。
+    #[serde(default = "default_true")]
+    pub legal_other_drives: bool,
+    /// 内容寻址 / 混合 P2P：允许把 `ipfs://CID` 经 IPFS 网关转换，并可把 `mirror_urls` 作为 WebSeed。
+    #[serde(default = "default_true")]
+    pub legal_ipfs_webseed: bool,
+    /// aria2 扩展 BT：`.torrent`/magnet 用 aria2c 下载（`--bt-tracker` 等）。
+    #[serde(default = "default_true")]
+    pub bt_aria2: bool,
+    /// qBittorrent 无界面核心：直接用 libtorrent 薄封装（Python sidecar），优先于 aria2。
+    #[serde(default = "default_true")]
+    pub bt_libtorrent: bool,
+    /// 自动从 XIU2/TrackersListCollection 获取并更新 trackers（best/all）。
+    #[serde(default = "default_true")]
+    pub bt_trackers: bool,
+    /// tracker 列表档位：`all`（141 个）或 `best`（89 个）。
+    #[serde(default = "default_trackers_mode")]
+    pub bt_trackers_mode: String,
+    /// tracker 自动更新周期（小时，最小 1）。
+    #[serde(default = "default_trackers_update_hours")]
+    pub bt_trackers_update_hours: u32,
+    /// libtorrent/aria2 BT 最大 peers（默认 200）。
+    #[serde(default = "default_bt_max_peers")]
+    pub bt_max_peers: usize,
+    /// BT 监听端口（默认 39800）。
+    #[serde(default = "default_bt_listen_port")]
+    pub bt_listen_port: u16,
+    /// 完成后继续做种分钟数（0 = 完成后立即停止，不长期做种）。
+    #[serde(default)]
+    pub bt_seed_time_min: u32,
+    /// libtorrent sidecar 使用的 Python（空 = 自动探测 python / py / WP_PYTHON）。
+    #[serde(default)]
+    pub bt_python: String,
+    /// IPFS HTTP 网关（`ipfs://CID` 转换用）。
+    #[serde(default = "default_ipfs_gateway")]
+    pub ipfs_gateway: String,
+    /// 合法镜像/WebSeed 列表（每行一个 URL；仅使用你有权分发的来源）。
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
 }
 
 fn default_aria2_enabled() -> bool {
@@ -113,6 +162,26 @@ fn default_aria2_enabled() -> bool {
 
 fn default_aria2_connections() -> usize {
     16
+}
+
+fn default_trackers_mode() -> String {
+    "all".into()
+}
+
+fn default_trackers_update_hours() -> u32 {
+    24
+}
+
+fn default_bt_max_peers() -> usize {
+    200
+}
+
+fn default_bt_listen_port() -> u16 {
+    39800
+}
+
+fn default_ipfs_gateway() -> String {
+    "https://ipfs.io/ipfs/".into()
 }
 
 impl Default for DownloadConfig {
@@ -124,6 +193,21 @@ impl Default for DownloadConfig {
             aria2: true,
             aria2_connections: 16,
             aria2_path: String::new(),
+            content_first: true,
+            legal_mirrors: true,
+            legal_other_drives: true,
+            legal_ipfs_webseed: true,
+            bt_aria2: true,
+            bt_libtorrent: true,
+            bt_trackers: true,
+            bt_trackers_mode: default_trackers_mode(),
+            bt_trackers_update_hours: default_trackers_update_hours(),
+            bt_max_peers: default_bt_max_peers(),
+            bt_listen_port: default_bt_listen_port(),
+            bt_seed_time_min: 0,
+            bt_python: String::new(),
+            ipfs_gateway: default_ipfs_gateway(),
+            mirror_urls: Vec::new(),
         }
     }
 }

@@ -216,6 +216,108 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             });
 
             ui.add_space(10.0);
+            // ── 合法替代与内容一致（内容一致优先 / BT 核心 / XIU2 trackers）
+            widgets::section_title(ui, &t, "合法替代与内容一致（BT / 内容一致优先）");
+            ui.add_space(4.0);
+            let tracker_status_text = app
+                .tracker_status
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            widgets::card(ui, &t, |ui| {
+                let d = &mut app.settings_draft;
+                ui.checkbox(
+                    &mut d.content_first,
+                    "内容一致优先（下载/BT 完成后自动 SHA-256/MD5/快速指纹 + .wpmeta.json + 内容索引）",
+                );
+                widgets::hint(
+                    ui,
+                    &t,
+                    "只处理自有/开放许可/明确授权内容；完整校验记录写入文件旁 .wpmeta.json 与 数据目录/内容索引.jsonl；BT 任务可另填期望 SHA-256",
+                );
+                ui.add_space(4.0);
+                egui::Grid::new("legal_alt_grid")
+                    .num_columns(3)
+                    .spacing([12.0, 7.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("合法替代 1：官方开放镜像 / WebSeed").size(12.5).color(t.text));
+                        ui.checkbox(&mut d.legal_mirrors, "");
+                        widgets::hint(ui, &t, "让 BT 任务把下方镜像 URL 作为 WebSeed（BEP19）；需自备合法镜像");
+                        ui.end_row();
+                        ui.label(RichText::new("合法替代 2：其他网盘同内容来源").size(12.5).color(t.text));
+                        ui.checkbox(&mut d.legal_other_drives, "");
+                        widgets::hint(ui, &t, "允许将夸克/光鸭/迅雷等已有适配作为合法来源；仅自有/授权内容");
+                        ui.end_row();
+                        ui.label(RichText::new("合法替代 5：IPFS / 内容寻址").size(12.5).color(t.text));
+                        ui.checkbox(&mut d.legal_ipfs_webseed, "");
+                        widgets::hint(ui, &t, "mirror_urls 中的 ipfs://CID 经网关转 HTTP WebSeed；需自己有 pin/合法副本");
+                        ui.end_row();
+                        ui.label(RichText::new("合法替代 6：aria2 扩展 BT").size(12.5).color(t.text));
+                        ui.checkbox(&mut d.bt_aria2, "");
+                        widgets::hint(ui, &t, ".torrent / magnet 走 aria2c（--bt-tracker / --bt-max-peers / --seed-time）；libtorrent 不可用时自动回退");
+                        ui.end_row();
+                        ui.label(RichText::new("合法替代 6：libtorrent 无界面核心").size(12.5).color(t.text));
+                        ui.checkbox(&mut d.bt_libtorrent, "");
+                        widgets::hint(ui, &t, "qBittorrent 同款内核薄封装（DHT/LSD/PEX/peers/WebSeed/做种参数齐全），优先于 aria2");
+                        ui.end_row();
+                        ui.label(RichText::new("XIU2 Trackers 自动获取/更新").size(12.5).color(t.text));
+                        ui.checkbox(&mut d.bt_trackers, "");
+                        widgets::hint(ui, &t, "从 XIU2/TrackersListCollection 的 cf.trackerslist.com 拉取 best/all（带 raw/jsdelivr 回退），缓存到 数据/工具/trackers");
+                        ui.end_row();
+                        ui.label(RichText::new("Trackers 档位").size(12.5).color(t.text));
+                        egui::ComboBox::from_id_salt("bt_trackers_mode")
+                            .selected_text(if d.bt_trackers_mode == "best" { "best（约 89 个）" } else { "all（约 141 个）" })
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(d.bt_trackers_mode == "best", "best（约 89 个）").clicked() { d.bt_trackers_mode = "best".into(); }
+                                if ui.selectable_label(d.bt_trackers_mode == "all", "all（约 141 个）").clicked() { d.bt_trackers_mode = "all".into(); }
+                            });
+                        widgets::hint(ui, &t, "all 覆盖更广；实际可用 tracker 随网络变化");
+                        ui.end_row();
+                        ui.label(RichText::new("Trackers 更新周期").size(12.5).color(t.text));
+                        ui.add(egui::DragValue::new(&mut d.bt_trackers_update_hours).range(1..=720).suffix(" 小时"));
+                        widgets::hint(ui, &t, "首次 BT 任务自动获取；过期后自动更新，更新失败回退旧缓存");
+                        ui.end_row();
+                        ui.label(RichText::new("BT 最大 peers").size(12.5).color(t.text));
+                        ui.add(egui::DragValue::new(&mut d.bt_max_peers).range(16..=2000));
+                        widgets::hint(ui, &t, "libtorrent connections_limit / aria2 --bt-max-peers；默认 200");
+                        ui.end_row();
+                        ui.label(RichText::new("BT 监听端口").size(12.5).color(t.text));
+                        ui.add(egui::DragValue::new(&mut d.bt_listen_port).range(1024..=65535));
+                        widgets::hint(ui, &t, "DHT/PEX/LPD 默认开；NAT/公网 IPv6 影响 peer 发现");
+                        ui.end_row();
+                        ui.label(RichText::new("完成后做种（分钟）").size(12.5).color(t.text));
+                        ui.add(egui::DragValue::new(&mut d.bt_seed_time_min).range(0..=1440));
+                        widgets::hint(ui, &t, "0 = 完成即停；仅对合法可分发内容做种");
+                        ui.end_row();
+                        ui.label(RichText::new("libtorrent 的 Python 路径").size(12.5).color(t.text));
+                        ui.add(egui::TextEdit::singleline(&mut d.bt_python).desired_width(300.0).hint_text("留空 = 自动探测 python / py；需 pip install libtorrent"));
+                        widgets::hint(ui, &t, "也可设 WP_PYTHON；缺失时自动回退 aria2 BT");
+                        ui.end_row();
+                        ui.label(RichText::new("IPFS HTTP 网关").size(12.5).color(t.text));
+                        ui.add(egui::TextEdit::singleline(&mut d.ipfs_gateway).desired_width(300.0).hint_text("https://ipfs.io/ipfs/"));
+                        widgets::hint(ui, &t, "仅用于把合法 ipfs://CID 转为 HTTP WebSeed；不搜索内容");
+                        ui.end_row();
+                    });
+                ui.add_space(4.0);
+                ui.label(RichText::new("合法镜像 / WebSeed 列表（每行一个 URL，可含 ipfs://CID；仅填有权分发的来源）").size(12.5).color(t.text));
+                ui.add(
+                    egui::TextEdit::multiline(&mut d.mirror_urls_text)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("https://mirror.example.com/file.iso\nipfs://bafy..."),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("⟳ 立即更新 XIU2 Trackers").clicked() {
+                        acts.push(Act::UpdateTrackers);
+                    }
+                    ui.label(RichText::new(tracker_status_text).size(11.5).color(t.text_weak));
+                });
+                widgets::hint(ui, &t, "BT 任务在「传输」页顶部添加（magnet: 或 .torrent 路径），完成后可直接播放视频；只下载自有/开放许可/明确授权内容");
+            });
+
+            ui.add_space(10.0);
             // ── 界面
             widgets::section_title(ui, &t, "界面");
             ui.add_space(4.0);
@@ -384,6 +486,7 @@ enum Act {
     OpenDataDir,
     OpenDownloadDir,
     CopyConfig,
+    UpdateTrackers,
 }
 
 fn apply(app: &mut App, act: Act) {
@@ -474,5 +577,6 @@ fn apply(app: &mut App, act: Act) {
                 app.toast(ToastKind::Success, "配置 JSON 已复制到剪贴板");
             }
         }
+        Act::UpdateTrackers => app.spawn_tracker_update(),
     }
 }

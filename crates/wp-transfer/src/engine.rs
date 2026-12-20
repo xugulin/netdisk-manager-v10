@@ -1855,6 +1855,7 @@ async fn download_once(
     {
         match try_aria2_download(inner, ctx, generation, total).await {
             Ok(Some(done)) => {
+                record_content_first(inner, ctx, generation, &ctx.local).await?;
                 return Ok(ExecOutcome {
                     remote_name: None,
                     total: Some(total.max(done)),
@@ -1880,11 +1881,65 @@ async fn download_once(
         .download(&ctx.src_path, &ctx.local, &opts, progress)
         .await
         .map_err(ExecError::from_error)?;
+    record_content_first(inner, ctx, generation, &ctx.local).await?;
     Ok(ExecOutcome {
         remote_name: None,
         total: Some(total.max(done)),
         done,
     })
+}
+
+/// 内容一致优先：下载结束后计算 SHA-256/MD5/快速指纹，写 `.wpmeta.json` 并记入内容索引。
+async fn record_content_first(
+    inner: &Arc<Inner>,
+    ctx: &RunCtx,
+    generation: u64,
+    path: &std::path::Path,
+) -> std::result::Result<(), ExecError> {
+    if !ctx.download.content_first {
+        return Ok(());
+    }
+    let p = path.to_path_buf();
+    let fp = tokio::task::spawn_blocking(move || crate::legal::fingerprint_file(&p))
+        .await
+        .map_err(|e| ExecError::Failed(Error::other(format!("内容校验任务失败：{e}"))))?
+        .map_err(|e| ExecError::Failed(Error::other(format!("内容一致优先校验失败：{e}"))))?;
+    let source = format!("{}:{}", ctx.src_instance, ctx.src_path);
+    let index = ctx
+        .cache_dir
+        .parent()
+        .map(|p| p.join("内容索引.jsonl"))
+        .unwrap_or_else(|| ctx.cache_dir.join("内容索引.jsonl"));
+    let p2 = path.to_path_buf();
+    let fp2 = fp.clone();
+    let source2 = source.clone();
+    tokio::task::spawn_blocking(move || -> wp_core::Result<()> {
+        crate::legal::write_sidecar(&p2, &fp2, &source2)?;
+        crate::legal::append_content_index(&index, &fp2, &p2, &source2)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| ExecError::Failed(Error::other(format!("内容校验落盘失败：{e}"))))?
+    .map_err(|e| ExecError::Failed(Error::other(format!("内容校验落盘失败：{e}"))))?;
+    let short = &fp.sha256[..fp.sha256.len().min(12)];
+    inner.set_note(
+        &ctx.id,
+        generation,
+        format!(
+            "内容一致优先：已记录 SHA-256 {}… / MD5 {}…（{} B）",
+            short,
+            &fp.md5[..fp.md5.len().min(8)],
+            fp.size
+        ),
+    );
+    wp_core::log_info!(
+        "传输",
+        "内容一致优先：{} 指纹已记录（SHA-256 {}…，{} B）",
+        path.display(),
+        short,
+        fp.size
+    );
+    Ok(())
 }
 
 /// 尝试用 aria2c 下载普通 HTTP 直链。返回 `Ok(None)` 表示不可用/不适用/失败（调用方回退）。

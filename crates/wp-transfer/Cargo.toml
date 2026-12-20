@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["process"] }
 chrono.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
 # 目录传输验证 example（examples/folder_ops_check.rs）需要真实网盘适配器

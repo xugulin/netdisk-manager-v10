@@ -51,6 +51,7 @@ impl TestEnv {
                 aria2: false,
                 aria2_connections: 4,
                 aria2_path: String::new(),
+                ..Default::default()
             },
             cache_dir: self.root.join("cache"),
             tasks_file: self.root.join("tasks.json"),
