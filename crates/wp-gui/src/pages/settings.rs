@@ -252,9 +252,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         ui.checkbox(&mut d.legal_ipfs_webseed, "");
                         widgets::hint(ui, &t, "mirror_urls 中的 ipfs://CID 经网关转 HTTP WebSeed；需自己有 pin/合法副本");
                         ui.end_row();
-                        ui.label(RichText::new("秒传预检（百度→光鸭，实验，默认关）").size(12.5).color(t.text));
+                        ui.label(RichText::new("秒传预检（百度→已登录且支持秒传的网盘，实验，默认关）").size(12.5).color(t.text));
                         ui.checkbox(&mut d.flash_precheck, "");
-                        widgets::hint(ui, &t, "跨盘到光鸭/点播百度视频前，用源文件真实 MD5+size 询问光鸭库存；命中(156) 0 字节导入（播放时自动改播光鸭副本，减少卡顿）；未命中清理令牌并回退原链路。仅自有/授权内容，接口可能失效");
+                        widgets::hint(ui, &t, "跨盘到支持盘/点播百度视频前，用源文件真实 MD5+size 依次询问所有已登录且支持 MD5 秒传的实例（当前支持：光鸭；夸克需SHA1/迅雷需GCID/百度需额外数据）；命中(156) 0 字节导入并改播目标盘副本，减少卡顿；未命中清理令牌并回退。仅自有/授权内容，接口可能失效");
                         ui.end_row();
                         ui.label(RichText::new("合法替代 6：aria2 扩展 BT").size(12.5).color(t.text));
                         ui.checkbox(&mut d.bt_aria2, "");

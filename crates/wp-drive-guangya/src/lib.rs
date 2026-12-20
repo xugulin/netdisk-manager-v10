@@ -513,6 +513,10 @@ impl Drive for GuangyaDrive {
         crate::cloud_add::tasks(self).await
     }
 
+    fn flash_import_supported(&self) -> bool {
+        true
+    }
+
     async fn try_flash_import_md5(
         &self,
         name: &str,

@@ -1757,21 +1757,41 @@ impl App {
                 return;
             }
         };
-        // task-31（实验，默认关）：点播百度视频前，若源 MD5 命中光鸭库存，则 0 字节秒传到光鸭并改播光鸭副本
-        // （光鸭直链通常 7–13MB/s，可绕开百度非 VIP 0.34–1.31Mbps 的在线瓶颈）。未命中/失败自动回退原百度播放。
+        // task-31（实验，默认关）：点播百度视频前，用源真实 MD5+size 依次询问**所有已登录且支持
+        // MD5 秒传的其他实例**（当前支持：光鸭；多个光鸭/未来其它支持 MD5+size 的盘自动纳入，不再写死光鸭）。
+        // 命中则 0 字节导入该目标盘并改播其副本；未命中/失败自动回退原百度播放。
         let flash_enabled = self.cfg.download.flash_precheck && matches!(drive.kind(), DriveKind::Baidu);
-        let guangya_target: Option<(std::sync::Arc<dyn wp_drive::Drive>, String)> = if flash_enabled {
-            self.drives.iter().find_map(|s| {
-                if s.kind() == DriveKind::Guangya {
-                    s.drive.clone().map(|d| (d, s.id().to_string()))
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
-        // 同步秒传面板：开关镜像 + 账号概览（多百度账号仅展示，不用于轮换/并发绕限速）。
+        let mut all_targets: Vec<(std::sync::Arc<dyn wp_drive::Drive>, String, String, bool, String)> = Vec::new();
+        for s in &self.drives {
+            if s.id() == drive_id || matches!(s.kind(), DriveKind::Local | DriveKind::Fake) {
+                continue;
+            }
+            let Some(d) = s.drive.clone() else { continue };
+            let supported = d.flash_import_supported();
+            let note = if supported {
+                "支持 MD5+size 秒传".to_string()
+            } else if s.kind() == DriveKind::Quark {
+                "需 MD5+SHA1，暂不能仅 MD5 预检".to_string()
+            } else if s.kind() == DriveKind::Baidu {
+                "rapidupload 需额外 256KiB 数据，暂不能仅 MD5 预检".to_string()
+            } else {
+                "需其他哈希/额外数据，暂不能仅 MD5 预检".to_string()
+            };
+            all_targets.push((
+                d,
+                s.id().to_string(),
+                s.display().to_string(),
+                supported,
+                note,
+            ));
+        }
+        let flash_targets: Vec<(std::sync::Arc<dyn wp_drive::Drive>, String, String)> =
+            all_targets
+                .iter()
+                .filter(|t| t.3)
+                .map(|t| (t.0.clone(), t.1.clone(), t.2.clone()))
+                .collect();
+        // 同步秒传面板：开关镜像 + 账号概览 + 全部已登录目的地（支持/不支持均展示）。
         self.player.flash.enabled = self.cfg.download.flash_precheck;
         self.player.flash.baidu_accounts = self
             .drives
@@ -1779,16 +1799,27 @@ impl App {
             .filter(|s| s.kind() == DriveKind::Baidu && s.drive.is_some())
             .map(|s| s.display().to_string())
             .collect();
-        self.player.flash.guangya_account = self
-            .drives
+        self.player.flash.destinations = all_targets
             .iter()
-            .find(|s| s.kind() == DriveKind::Guangya && s.drive.is_some())
-            .map(|s| s.display().to_string());
+            .map(|t| flash_panel::FlashTarget {
+                name: t.2.clone(),
+                supported: t.3,
+                note: t.4.clone(),
+            })
+            .collect();
         if flash_enabled {
-            self.player.flash.status = if guangya_target.is_some() {
-                "正在预检光鸭库存（命中将自动改播光鸭副本）…".into()
+            self.player.flash.status = if flash_targets.is_empty() {
+                "已开启，但没有已登录且支持 MD5 秒传的目标盘（当前支持光鸭）；继续原百度播放。".into()
             } else {
-                "已开启，但未检测到已登录的光鸭账号；继续原百度播放。".into()
+                format!(
+                    "正在依次预检 {} 个支持 MD5 秒传的已登录实例（{}）；命中将自动改播目标盘副本…",
+                    flash_targets.len(),
+                    flash_targets
+                        .iter()
+                        .map(|t| t.2.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                )
             };
         }
         let label = label
@@ -1801,6 +1832,7 @@ impl App {
         let path_for_task = path.clone();
         let label_for_task = label.clone();
         let drive_id_for_task = drive_id.clone();
+        let flash_targets_for_task = flash_targets.clone();
         self.toast(
             ToastKind::Info,
             format!("正在解析网盘播放源（{drive_name}）：{label}"),
@@ -1811,19 +1843,32 @@ impl App {
             let mut play_path = path_for_task.clone();
             let mut play_label = label_for_task.clone();
             let mut used_flash = false;
-            if flash_enabled {
-                if let Some((gdrive, gid)) = guangya_target.clone() {
-                    if let Ok(Ok(ent)) = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        drive_for_task.stat(&path_for_task),
-                    )
-                    .await
-                    {
-                        if ent.size >= FLASH_PLAY_MIN_BYTES {
-                            if let Some(md5) = raw_entry_md5(&ent) {
+            if flash_enabled && !flash_targets_for_task.is_empty() {
+                if let Ok(Ok(ent)) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    drive_for_task.stat(&path_for_task),
+                )
+                .await
+                {
+                    if ent.size >= FLASH_PLAY_MIN_BYTES {
+                        if let Some(md5) = raw_entry_md5(&ent) {
+                            // 所有已登录且支持 MD5 秒传的实例依次尝试；共享一个 12s 总预算。
+                            let deadline =
+                                tokio::time::Instant::now() + Duration::from_secs(12);
+                            for (tdrive, tid, tname) in flash_targets_for_task.clone() {
+                                let remain =
+                                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                                if remain.is_zero() {
+                                    wp_core::log_warn!(
+                                        "播放器",
+                                        "秒传预检总预算 12s 用尽，回退原百度播放：{}",
+                                        ent.name
+                                    );
+                                    break;
+                                }
                                 match tokio::time::timeout(
-                                    Duration::from_secs(12),
-                                    gdrive.try_flash_import_md5(
+                                    remain,
+                                    tdrive.try_flash_import_md5(
                                         &ent.name,
                                         ent.size,
                                         &md5,
@@ -1839,39 +1884,46 @@ impl App {
                                         {
                                             wp_core::log_warn!(
                                                 "播放器",
-                                                "秒传预检返回条目不完整/大小不符（id={:?}, path={:?}, size={} / 期望 {}）：回退原百度播放",
+                                                "秒传预检返回条目不完整/大小不符（目标 {tname}，id={:?}, path={:?}, size={} / 期望 {}）：跳过该目标",
                                                 fe.id, fe.path, fe.size, ent.size
                                             );
-                                        } else {
-                                            used_flash = true;
-                                            play_drive = gdrive.clone();
-                                            play_drive_id = gid;
-                                            play_path = fe.path.clone();
-                                            play_label = format!("{} · 光鸭秒传", label_for_task);
-                                            wp_core::log_info!(
-                                                "播放器",
-                                                "秒传预检命中：{}（{} B，MD5 {}…）→ 改播光鸭副本 {}（0 字节）",
-                                                ent.name,
-                                                ent.size,
-                                                &md5[..8],
-                                                fe.path
-                                            );
+                                            continue;
                                         }
+                                        used_flash = true;
+                                        play_drive = tdrive.clone();
+                                        play_drive_id = tid;
+                                        play_path = fe.path.clone();
+                                        play_label = format!(
+                                            "{} · 秒传加速（{}）",
+                                            label_for_task, tname
+                                        );
+                                        wp_core::log_info!(
+                                            "播放器",
+                                            "秒传预检命中（目标 {tname}）：{}（{} B，MD5 {}…）→ 改播目标盘副本 {}（0 字节）",
+                                            ent.name,
+                                            ent.size,
+                                            &md5[..8],
+                                            fe.path
+                                        );
+                                        break;
                                     }
                                     Ok(Ok(None)) => wp_core::log_debug!(
                                         "播放器",
-                                        "秒传预检未命中（{}）：继续原百度播放",
+                                        "秒传预检未命中（目标 {tname}，{}）：尝试下一个已登录目标盘",
                                         ent.name
                                     ),
                                     Ok(Err(e)) => wp_core::log_warn!(
                                         "播放器",
-                                        "秒传预检失败（回退原百度播放）：{e}"
+                                        "秒传预检失败（目标 {tname}，继续下一个）：{e}"
                                     ),
-                                    Err(_) => wp_core::log_warn!(
-                                        "播放器",
-                                        "秒传预检超时（12s，回退原百度播放）：{}",
-                                        ent.name
-                                    ),
+                                    Err(_) => {
+                                        wp_core::log_warn!(
+                                            "播放器",
+                                            "秒传预检超时（总预算 12s，目标 {tname}），回退原百度播放：{}",
+                                            ent.name
+                                        );
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1887,7 +1939,7 @@ impl App {
             if used_flash && result.is_err() {
                 wp_core::log_warn!(
                     "播放器",
-                    "光鸭秒传副本解析失败，回退原百度播放：{}",
+                    "目标盘秒传副本解析失败，回退原百度播放：{}",
                     result.as_ref().err().map(|e| e.to_string()).unwrap_or_default()
                 );
                 play_drive = drive_for_task.clone();
@@ -1941,7 +1993,7 @@ impl App {
         if seq != self.remote_seq {
             return; // 过期请求
         }
-        let flash_hit = label.ends_with(" · 光鸭秒传");
+        let flash_hit = label.contains(" · 秒传加速（");
         let flash_on = self.cfg.download.flash_precheck;
         let src_is_baidu = self
             .slot_by_id(&drive)
@@ -1957,17 +2009,20 @@ impl App {
                     label
                 };
                 if flash_hit && flash_on {
-                    let orig = label
-                        .strip_suffix(" · 光鸭秒传")
-                        .unwrap_or(label.as_str())
-                        .to_string();
+                    let (orig, target) = match label.split_once(" · 秒传加速（") {
+                        Some((o, t)) => (
+                            o.to_string(),
+                            t.trim_end_matches('）').to_string(),
+                        ),
+                        None => (label.clone(), "目标盘".to_string()),
+                    };
                     self.player
                         .flash
-                        .record_hit(orig, path.clone(), String::new(), network.size);
+                        .record_hit(orig, path.clone(), target, String::new(), network.size);
                 } else if flash_on && src_is_baidu {
                     self.player
                         .flash
-                        .record_miss("未命中（或文件<16MiB/光鸭不可用）");
+                        .record_miss("未命中（或文件<16MiB/无已登录且支持 MD5 秒传的目标盘）");
                 }
                 wp_core::log_info!(
                     "播放器",
@@ -3036,6 +3091,48 @@ impl App {
     /// task-29：百度非会员等链路的实测带宽远低于视频码率时，在线“边下边播”物理上不可能流畅；
     /// 自动暂停在线播放，交给 wp-stream 继续后台缓存整个文件（prefetch_all），缓存完整后
     /// 自动切换到本地缓存文件播放（离线同款流畅）；不改变任何会员/券/限速绕过逻辑。
+    /// 每帧同步秒传加速面板：开关镜像、已登录百度账号、全部已登录目的地（含是否支持 MD5 秒传）。
+    /// 只做展示/候选刷新，不发起任何网络请求；支持 MD5+size 的实例会在点播预检时依次尝试。
+    pub fn sync_flash_ui(&mut self) {
+        self.player.flash.enabled = self.cfg.download.flash_precheck;
+        self.player.flash.baidu_accounts = self
+            .drives
+            .iter()
+            .filter(|s| s.kind() == DriveKind::Baidu && s.drive.is_some())
+            .map(|s| s.display().to_string())
+            .collect();
+        let mut destinations = Vec::new();
+        for s in &self.drives {
+            if matches!(s.kind(), DriveKind::Local | DriveKind::Fake) {
+                continue;
+            }
+            let Some(d) = s.drive.as_ref() else { continue };
+            let supported = d.flash_import_supported();
+            let note = if supported {
+                "支持 MD5+size 秒传".to_string()
+            } else if s.kind() == DriveKind::Quark {
+                "需 MD5+SHA1，暂不能仅 MD5 预检".to_string()
+            } else if s.kind() == DriveKind::Baidu {
+                "rapidupload 需额外 256KiB 数据，暂不能仅 MD5 预检".to_string()
+            } else {
+                "需其他哈希/额外数据，暂不能仅 MD5 预检".to_string()
+            };
+            destinations.push(flash_panel::FlashTarget {
+                name: s.display().to_string(),
+                supported,
+                note,
+            });
+        }
+        self.player.flash.destinations = destinations;
+        // 启动/外部设置切换时同步文案；不覆盖“正在预检/命中/未命中”等运行态结果。
+        if self.player.flash.enabled
+            && (self.player.flash.status.starts_with("未启用")
+                || self.player.flash.status.starts_with("已关闭"))
+        {
+            self.player.flash.status = "已开启：播放 ≥16MiB 百度视频时，将依次询问所有已登录且支持 MD5 秒传的目标盘（当前支持光鸭）；命中则 0 字节导入并改播其副本，未命中/首次失败回退百度。".into();
+        }
+    }
+
     pub fn check_proxy_cache_wait(&mut self) {
         // 每帧记录最近窗口实测下载速率（即使尚未进入 cache_wait）：既能识别「开头突发/券到期后
         // 真实降速」，也供 tick 的带宽不足提示复用。app.rs 在本函数**之后**才刷新 proxy_diag，
@@ -3258,7 +3355,7 @@ impl App {
             PlayerAction::SetFlashPrecheck(on) => {
                 self.player.flash.enabled = on;
                 self.player.flash.status = if on {
-                    "已开启：播放 ≥16MiB 的百度视频时将先查光鸭库存；命中则 0 字节导入并改播光鸭副本，未命中/失败回退百度。".into()
+                    "已开启：播放 ≥16MiB 的百度视频时将依次查所有已登录且支持 MD5 秒传的目标盘（当前支持光鸭）；命中则 0 字节导入并改播其副本，未命中/首次失败回退百度。".into()
                 } else {
                     "已关闭：视频播放不做秒传预检，走原百度链路。".into()
                 };
@@ -3269,7 +3366,7 @@ impl App {
                     self.toast(
                         ToastKind::Info,
                         if on {
-                            "已开启视频播放秒传加速（百度→光鸭，实验）"
+                            "已开启视频播放秒传加速（百度→已登录且支持秒传的网盘，实验）"
                         } else {
                             "已关闭视频播放秒传加速"
                         },

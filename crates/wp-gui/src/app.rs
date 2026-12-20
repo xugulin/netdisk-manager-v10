@@ -2264,7 +2264,7 @@ impl App {
         self.player.flash.enabled = d.flash_precheck;
         if flash_was != d.flash_precheck {
             self.player.flash.status = if d.flash_precheck {
-                "已开启：播放 ≥16MiB 百度视频时先查光鸭库存；命中则 0 字节导入并改播光鸭；未命中/首次解析失败回退百度。".into()
+                "已开启：播放 ≥16MiB 百度视频时依次查所有已登录且支持 MD5 秒传的目标盘（当前支持光鸭）；命中则 0 字节导入并改播其副本；未命中/首次解析失败回退百度。".into()
             } else {
                 "已关闭：视频播放不做秒传预检，走原百度链路。".into()
             };
@@ -3049,6 +3049,7 @@ impl eframe::App for App {
         self.frames += 1;
         self.poll_events();
         self.player.tick(&ctx);
+        self.sync_flash_ui();
         self.check_proxy_cache_wait();
         self.tick_transfers(false);
         self.poll_logs();
