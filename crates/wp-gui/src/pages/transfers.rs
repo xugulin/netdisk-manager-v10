@@ -106,6 +106,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let font = egui::FontId::proportional(12.5);
     let cy = hrect.center().y;
     let x0 = hrect.left() + 10.0;
+    let cols = row_cols(total_w);
     ui.painter().text(
         egui::pos2(x0, cy),
         egui::Align2::LEFT_CENTER,
@@ -114,21 +115,21 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         t.text_weak,
     );
     ui.painter().text(
-        egui::pos2(x0 + 400.0, cy),
+        egui::pos2(hrect.left() + cols.progress_x, cy),
         egui::Align2::LEFT_CENTER,
         "进度",
         font.clone(),
         t.text_weak,
     );
     ui.painter().text(
-        egui::pos2(x0 + 660.0, cy),
+        egui::pos2(hrect.left() + cols.speed_x, cy),
         egui::Align2::LEFT_CENTER,
         "速度",
         font.clone(),
         t.text_weak,
     );
     ui.painter().text(
-        egui::pos2(x0 + 760.0, cy),
+        egui::pos2(hrect.left() + cols.status_x, cy),
         egui::Align2::LEFT_CENTER,
         "状态",
         font.clone(),
@@ -167,6 +168,100 @@ fn stat_card(ui: &mut Ui, t: &Theme, w: f32, label: &str, value: &str, color: Co
         });
 }
 
+/// 任务行自适应列位置（相对行 left；解决固定 x=400/660/760 与右侧按钮在 1100–1280 宽窗口重叠）。
+///
+/// 排布原则：**从右向左定列**，所有列都贴着右缘的按钮区依次往左推，
+/// 文件名列吃掉剩余宽度（进度条只在 110..220 之间伸缩），因此任意窗口宽度下都不会相互压盖。
+/// 应用窗口最小宽度 1200（可用宽度约 1034），正常不会走到下面的下限；下限只用于极窄的兜底。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowCols {
+    /// 文件名/副标题可用的文本宽度（px）。文本从 `ROW_PAD_X + ROW_ICON_W` 开始，右侧留 `NAME_GAP`。
+    name_w: f32,
+    /// 进度条左缘（相对行 left；与表头「进度」同一坐标）。
+    progress_x: f32,
+    progress_w: f32,
+    /// 速度列左缘（与表头「速度」同一坐标）。
+    speed_x: f32,
+    /// 状态列左缘（与表头「状态」同一坐标）。
+    status_x: f32,
+    /// 行尾按钮区左缘。
+    action_x: f32,
+}
+
+/// 行左内边距 / 类型图标列宽；文件名文本从 `ROW_PAD_X + ROW_ICON_W` 开始。
+const ROW_PAD_X: f32 = 10.0;
+const ROW_ICON_W: f32 = 22.0;
+/// 文件名裁剪区与进度条之间的留白。
+const NAME_GAP: f32 = 8.0;
+/// 进度条与速度列之间的留白。
+const PROGRESS_GAP: f32 = 12.0;
+/// 速度列宽：容纳 "192 MB/s" / "1.29 GB/s" 一类最长速度文本，并与状态列留白。
+const SPEED_COL_W: f32 = 86.0;
+/// 状态列宽：三字状态（进行中/已暂停/已取消/排队中）约 36px，留足与按钮区、速度列的间距。
+const STATUS_COL_W: f32 = 68.0;
+/// 行尾按钮区宽度：最宽组合「▶ 播放已下载 + 暂停 + 取消」实测约 223px；
+/// 取 252px，既留约 29px 安全余量（字体回退/滚动条），又不挤占文件名列。
+const ACTION_COL_W: f32 = 252.0;
+const PROGRESS_MAX_W: f32 = 220.0;
+const PROGRESS_MIN_W: f32 = 110.0;
+/// 文件名列尽量保留的最小宽度；只有行可用宽度低于约 800px 时才会让步
+/// （应用最小窗口 1200 → 行可用宽度约 1034px，文件名列实际 356px / 1280 宽时 436px）。
+const NAME_MIN_W: f32 = 120.0;
+
+fn row_cols(total_w: f32) -> RowCols {
+    let name_left = ROW_PAD_X + ROW_ICON_W;
+    // 从右往左：按钮区 → 状态 → 速度 → 进度条 → 文件名。
+    let action_x = total_w - ACTION_COL_W;
+    let status_x = action_x - STATUS_COL_W;
+    let speed_x = status_x - SPEED_COL_W;
+    let progress_right = speed_x - PROGRESS_GAP;
+    // 先给文件名留 NAME_MIN_W，再决定进度条能占多宽（110..220 之间伸缩）。
+    let progress_min_x = name_left + NAME_MIN_W + NAME_GAP;
+    let progress_w = (progress_right - progress_min_x).clamp(PROGRESS_MIN_W, PROGRESS_MAX_W);
+    let progress_x = progress_right - progress_w;
+    let name_w = (progress_x - name_left - NAME_GAP).max(0.0);
+    RowCols { name_w, progress_x, progress_w, speed_x, status_x, action_x }
+}
+
+/// 按「渲染宽度」把文本截断到 `max_w` 以内：放不下时取尽量长的前缀 + 单个「…」。
+///
+/// 与 `widgets::ellipsis` 的按字符数截断不同：中文/全角字符在 10.5~13px 字号下约 10~13px 宽，
+/// ASCII 仅约 6px，按字符数估算会把省略号本身也切出裁剪区（看起来像被硬切）。
+/// `measure` 由调用方注入（界面用 egui 实际字体度量；测试用确定性宽度函数）。
+fn fit_text(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> String {
+    if text.is_empty() || max_w <= 0.0 {
+        return String::new();
+    }
+    if measure(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push('…');
+        if measure(&cand) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push('…');
+    out
+}
+
+/// 用 egui 的真实字体度量做宽度裁剪（多字节/中英混排都精确到像素）。
+fn fit_text_ui(ui: &Ui, text: &str, font: &egui::FontId, color: Color32, max_w: f32) -> String {
+    fit_text(text, max_w, |s| {
+        ui.painter()
+            .layout_no_wrap(s.to_string(), font.clone(), color)
+            .size()
+            .x
+    })
+}
+
 fn row(
     ui: &mut Ui,
     t: &Theme,
@@ -182,6 +277,7 @@ fn row(
     }
     let cy = rect.center().y;
     let x0 = rect.left() + 10.0;
+    let cols = row_cols(total_w);
 
     // 类型图标 + 文件名
     let (icon, kind_label) = match task.kind {
@@ -196,11 +292,19 @@ fn row(
         egui::FontId::proportional(16.0),
         t.accent,
     );
-    ui.painter().text(
+    let name_clip = egui::Rect::from_min_max(
+        egui::pos2(x0 + 22.0, rect.top()),
+        egui::pos2(rect.left() + cols.progress_x - 6.0, rect.bottom()),
+    );
+    // 按字体实际宽度裁剪并补「…」：CJK 与 ASCII 宽度不同，按字符数估算会把省略号也切掉。
+    let name_font = egui::FontId::proportional(13.0);
+    let name_shown = fit_text_ui(ui, &task.file_name, &name_font, t.text, cols.name_w);
+    let name_truncated = name_shown != task.file_name;
+    ui.painter().with_clip_rect(name_clip).text(
         egui::pos2(x0 + 22.0, cy - 7.0),
         egui::Align2::LEFT_CENTER,
-        widgets::ellipsis(&task.file_name, 46),
-        egui::FontId::proportional(13.0),
+        name_shown,
+        name_font,
         t.text,
     );
     // 多账号场景下必须显示「源实例 → 目标实例」，否则看不出来是哪两个账号在传。
@@ -223,17 +327,27 @@ fn row(
     if !task.note.is_empty() {
         sub = format!("{sub} · {}", task.note);
     }
-    ui.painter().text(
+    let sub_font = egui::FontId::proportional(10.5);
+    let sub_shown = fit_text_ui(ui, &sub, &sub_font, t.text_weak, cols.name_w);
+    let sub_truncated = sub_shown != sub;
+    ui.painter().with_clip_rect(name_clip).text(
         egui::pos2(x0 + 22.0, cy + 9.0),
         egui::Align2::LEFT_CENTER,
-        widgets::ellipsis(&sub, 76),
-        egui::FontId::proportional(10.5),
+        sub_shown,
+        sub_font,
         t.text_weak,
     );
+    // 被裁剪的完整文件名/路径/备注可悬停查看；进度条上悬停也会显示 note。
+    if name_truncated || sub_truncated {
+        ui.allocate_rect(name_clip, Sense::hover())
+            .on_hover_text(format!("{}\n{}", task.file_name, sub));
+    }
 
     // 进度条
-    let bar_rect =
-        egui::Rect::from_min_size(egui::pos2(x0 + 400.0, cy - 6.0), Vec2::new(220.0, 12.0));
+    let bar_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + cols.progress_x, cy - 6.0),
+        Vec2::new(cols.progress_w, 12.0),
+    );
     ui.painter().rect_filled(bar_rect, 4, t.border);
     let p = task.progress();
     if p > 0.0 {
@@ -247,22 +361,24 @@ fn row(
         ui.painter().rect_filled(fr, 4, fill);
     }
     ui.painter().text(
-        egui::pos2(x0 + 400.0, cy + 11.0),
+        egui::pos2(rect.left() + cols.progress_x, cy + 11.0),
         egui::Align2::LEFT_CENTER,
         task.progress_text(),
         egui::FontId::proportional(10.5),
         t.text_weak,
     );
     if !task.note.is_empty() {
-        let note_rect =
-            egui::Rect::from_min_size(egui::pos2(x0 + 400.0, cy - 6.0), Vec2::new(220.0, 12.0));
+        let note_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + cols.progress_x, cy - 6.0),
+            Vec2::new(cols.progress_w, 12.0),
+        );
         ui.allocate_rect(note_rect, Sense::hover())
             .on_hover_text(&task.note);
     }
 
     // 速度
     ui.painter().text(
-        egui::pos2(x0 + 660.0, cy),
+        egui::pos2(rect.left() + cols.speed_x, cy),
         egui::Align2::LEFT_CENTER,
         task.speed_text(),
         egui::FontId::proportional(12.0),
@@ -278,7 +394,7 @@ fn row(
         TaskState::Canceled => ("已取消", t.text_weak),
     };
     ui.painter().text(
-        egui::pos2(x0 + 760.0, cy),
+        egui::pos2(rect.left() + cols.status_x, cy),
         egui::Align2::LEFT_CENTER,
         state_text,
         egui::FontId::proportional(12.0),
@@ -288,7 +404,7 @@ fn row(
         let err = widgets::ellipsis(&task.error, 36);
         let resp = ui
             .allocate_rect(
-                egui::Rect::from_min_size(egui::pos2(x0 + 760.0, cy - 8.0), Vec2::new(180.0, 16.0)),
+            egui::Rect::from_min_size(egui::pos2(rect.left() + cols.status_x, cy - 8.0), Vec2::new(54.0, 16.0)),
                 Sense::hover(),
             )
             .on_hover_text(&task.error);
@@ -308,8 +424,8 @@ fn row(
     };
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
-            egui::pos2(rect.right() - 250.0, rect.top() + 6.0),
-            Vec2::new(250.0, h - 12.0),
+            egui::pos2(rect.left() + cols.action_x, rect.top() + 6.0),
+            Vec2::new((rect.right() - (rect.left() + cols.action_x)).max(180.0), h - 12.0),
         )),
         |ui| {
             ui.horizontal(|ui| match task.state {
@@ -617,4 +733,119 @@ fn apply(app: &mut App, act: Act) {
     app.tick_transfers(true);
     app.transfer.save();
     app.bt.save();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EPS: f32 = 0.01;
+
+    /// 逐项校验各列位置：从左到右依次为 文件名 → 进度 → 速度 → 状态 → 按钮区，
+    /// 相邻列之间不得互相压盖，且最右列必须正好贴住行右缘。
+    fn check_cols(total_w: f32) -> RowCols {
+        let cols = row_cols(total_w);
+        let name_left = ROW_PAD_X + ROW_ICON_W;
+        assert!((cols.progress_x - (name_left + cols.name_w + NAME_GAP)).abs() < EPS,
+            "w={total_w}: 文件名列宽与进度列左缘不自洽: {cols:?}");
+        assert!(cols.progress_x >= name_left, "w={total_w}: 进度条压到图标/文件名起点: {cols:?}");
+        assert!(cols.progress_w >= PROGRESS_MIN_W - EPS && cols.progress_w <= PROGRESS_MAX_W + EPS,
+            "w={total_w}: 进度条宽度超出 110..220: {cols:?}");
+        assert!(cols.progress_x + cols.progress_w <= cols.speed_x - PROGRESS_GAP + EPS,
+            "w={total_w}: 进度条与速度列重叠: {cols:?}");
+        assert!((cols.speed_x + SPEED_COL_W - cols.status_x).abs() < EPS,
+            "w={total_w}: 速度列与状态列未紧邻: {cols:?}");
+        assert!((cols.status_x + STATUS_COL_W - cols.action_x).abs() < EPS,
+            "w={total_w}: 状态列与按钮区未紧邻: {cols:?}");
+        assert!((cols.action_x + ACTION_COL_W - total_w).abs() < EPS,
+            "w={total_w}: 按钮区未贴住右缘: {cols:?}");
+        cols
+    }
+
+    #[test]
+    fn row_cols_are_disjoint_at_real_window_widths() {
+        // 1280 宽窗口内容区约 1114px；1200（应用最小宽度，最接近用户 1194 的场景）约 1034px。
+        // 再覆盖更窄的兜底宽度和更宽的窗口。
+        // 600 是文件名列仍非零的兜底下限（再窄时文件名列退化为 0，不属于真实窗口场景）。
+        for w in [1034.0, 1114.0, 1000.0, 900.0, 800.0, 760.0, 700.0, 640.0, 600.0, 1400.0, 1920.0, 2400.0] {
+            check_cols(w);
+        }
+    }
+
+    #[test]
+    fn row_cols_give_more_room_to_filename_on_wide_windows() {
+        let narrow = check_cols(1034.0);
+        let wide = check_cols(1114.0);
+        // 1200 窗口：文件名列至少 300px（约 23 个汉字），保证长中文名不会被压得过短。
+        assert!(narrow.name_w >= 300.0, "1200 窗口下文件名仅 {}px", narrow.name_w);
+        // 宽 80px 的额外空间全部给文件名列；进度/速度/状态/按钮列位置不动。
+        assert!((wide.name_w - narrow.name_w - 80.0).abs() < EPS);
+        assert!((wide.progress_x - narrow.progress_x - 80.0).abs() < EPS);
+        assert!((wide.progress_w - narrow.progress_w).abs() < EPS);
+        assert!((wide.speed_x - narrow.speed_x - 80.0).abs() < EPS);
+        assert!((wide.status_x - narrow.status_x - 80.0).abs() < EPS);
+        assert!((wide.action_x - narrow.action_x - 80.0).abs() < EPS);
+        assert!(wide.progress_w <= PROGRESS_MAX_W + EPS);
+    }
+
+    #[test]
+    fn action_column_leaves_room_for_widest_button_row() {
+        // 1280 截图实测：「▶ 播放已下载 + 暂停 + 取消」三按钮连同间距约 223px。
+        // 按钮区 252px 须留 >= 20px 余量（字体回退/滚动条/圆角边框），不能挤出窗口。
+        const MEASURED_WIDEST_BUTTONS: f32 = 223.0;
+        assert!(ACTION_COL_W - MEASURED_WIDEST_BUTTONS >= 20.0,
+            "按钮区 {}px 对最宽按钮组 {}px 余量不足", ACTION_COL_W, MEASURED_WIDEST_BUTTONS);
+        for w in [1034.0, 1114.0, 2400.0] {
+            let cols = check_cols(w);
+            assert!(cols.action_x + MEASURED_WIDEST_BUTTONS <= w - 20.0,
+                "w={w}: 三按钮右端离窗口右缘不足 20px");
+        }
+    }
+
+    /// 测试用的确定性宽度：ASCII 6px、其余（中文/全角/符号）10px。
+    fn test_measure(s: &str) -> f32 {
+        s.chars().map(|c| if c.is_ascii() { 6.0 } else { 10.0 }).sum()
+    }
+
+    #[test]
+    fn fit_text_keeps_text_that_fits() {
+        assert_eq!(fit_text("短文件名.mp4", 200.0, test_measure), "短文件名.mp4");
+        assert_eq!(fit_text("", 200.0, test_measure), "");
+        // 恰好等于上限也原样保留，不无故加省略号。
+        let exact = "恰好十个字的名字.mp4";
+        let w = test_measure(exact);
+        assert_eq!(fit_text(exact, w, test_measure), exact);
+        assert_eq!(fit_text(exact, w - 1.0, test_measure).chars().last(), Some('…'));
+    }
+
+    #[test]
+    fn fit_text_truncates_long_cjk_with_visible_ellipsis() {
+        let long = "这是一个非常非常长的中文文件名用于验证按实际宽度截断而不是按字符数估算-2026年度珍藏合集.mp4";
+        let shown = fit_text(long, 120.0, test_measure);
+        assert!(shown.ends_with('…'), "截断后应以省略号收尾: {shown}");
+        assert!(test_measure(&shown) <= 120.0 + EPS, "截断结果 {}px 超出 120px: {shown}", test_measure(&shown));
+        assert!(shown.chars().count() < long.chars().count());
+        // 11 个汉字 + … = 120px 正好放满；不能只剩一个省略号或截得过短。
+        assert_eq!(shown.chars().count(), 12, "120px 应放 11 个汉字 + 省略号: {shown}");
+        // 不能丢字：前缀必须原样保留（只允许末尾追加了一个省略号）。
+        let prefix: String = shown.chars().take(shown.chars().count() - 1).collect();
+        assert!(long.starts_with(&prefix), "前缀被改动: {shown}");
+    }
+
+    #[test]
+    fn fit_text_packs_more_ascii_than_cjk_in_same_width() {
+        let cjk = fit_text("中文中文中文中文中文中文中文中文中文中文.mp4", 120.0, test_measure);
+        let ascii = fit_text("a-very-long-english-file-name-for-layout-testing-2026-final.mp4", 120.0, test_measure);
+        assert!(cjk.ends_with('…') && ascii.ends_with('…'));
+        assert!(test_measure(&cjk) <= 120.0 + EPS && test_measure(&ascii) <= 120.0 + EPS);
+        assert!(ascii.chars().count() > cjk.chars().count(),
+            "ASCII 同宽度应比中文放下更多字符: ascii={} cjk={}", ascii.chars().count(), cjk.chars().count());
+    }
+
+    #[test]
+    fn fit_text_handles_tiny_width_without_panicking() {
+        // 极窄宽度连「…」都放不下时，至少返回省略号而不是 panic / 空串。
+        assert_eq!(fit_text("很长的名字", 3.0, test_measure), "…");
+        assert_eq!(fit_text("很长的名字", 0.0, test_measure), "");
+    }
 }

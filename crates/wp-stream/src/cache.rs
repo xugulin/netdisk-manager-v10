@@ -11,8 +11,10 @@
 //!
 //! LRU：进程内记录每个缓存项的最近访问时间；超过 `max_bytes` 时优先删除**已无使用者**
 //! （`Weak` 无法升级）的旧缓存；仍有使用者的缓存不会被抢占（仅告警日志，等其关闭后下次清理）。
+//! 未超限时不做任何清理（缓存供跨会话复用）；另支持 **pin**：正在本地播放 / 最近完成的全文件
+//! 缓存不参与 LRU 清理，解除固定（或下一个完整缓存关闭让位）后才可被淘汰。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -171,25 +173,51 @@ impl CacheEntry {
         let Some(slot) = self.chunks.get(idx as usize).cloned() else {
             return Err(Error::other(format!("缓存块越界：{idx}")));
         };
+        let mut fetch = Some(fetch);
         loop {
             // 先注册唤醒再查状态，避免「检查-等待」之间 notify 丢失。
             let notified = slot.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            match slot.state() {
-                ChunkState::Ready => return Ok(()),
-                ChunkState::Failed(_) => {
-                    // 失败是一个「瞬时状态」：下载者已拿到错误返回；
-                    // 其他等待者/后续访问复位后重新抢下载权重试（避免把一次失败永久化）。
-                    slot.set_state(ChunkState::Missing);
-                    continue;
+            // 「读状态 + 抢占」在同一把锁内完成：否则两个并发调用者可能同时看到 Missing
+            // 而各自下载同一块（重复写盘、ready_chunks 多加，导致 is_complete 提前为真）。
+            enum Claim {
+                /// 已就绪。
+                Ready,
+                /// 别人正在下载，等通知后重查。
+                Wait,
+                /// 失败已复位为 Missing，本轮立刻重查（此时不能 await：可能无人再 notify）。
+                Retry,
+                /// 本调用者抢到了下载权。
+                Claimed,
+            }
+            let claim = {
+                let mut state = slot.state.lock().expect("chunk state poisoned");
+                let current = state.clone();
+                match current {
+                    ChunkState::Ready => Claim::Ready,
+                    ChunkState::Loading => Claim::Wait,
+                    ChunkState::Failed(_) => {
+                        // 失败是一个「瞬时状态」：下载者已拿到错误返回；
+                        // 其他等待者/后续访问复位后重新抢下载权重试（避免把一次失败永久化）。
+                        *state = ChunkState::Missing;
+                        Claim::Retry
+                    }
+                    ChunkState::Missing => {
+                        *state = ChunkState::Loading;
+                        Claim::Claimed
+                    }
                 }
-                ChunkState::Loading => {
+            };
+            match claim {
+                Claim::Ready => return Ok(()),
+                Claim::Retry => continue,
+                Claim::Wait => {
                     notified.await;
                 }
-                ChunkState::Missing => {
-                    slot.set_state(ChunkState::Loading);
+                Claim::Claimed => {
+                    let fetch = fetch.take().expect("fetch 只会在抢到下载权时消费一次");
                     let mut guard = FetchGuard {
                         slot: &slot,
                         armed: true,
@@ -311,6 +339,11 @@ struct EntryMeta {
 pub struct CacheManager {
     config: CacheConfig,
     entries: Mutex<HashMap<String, EntryMeta>>,
+    /// 显式固定的数据文件路径（正在本地播放等）：LRU 清理不动它们，直到 unpin。
+    pins: Mutex<HashSet<PathBuf>>,
+    /// 最近一个「整文件缓存完成后被关闭」的数据文件路径（自动 pin 槽位）：
+    /// 保护刚切到本地播放的 `.data`；只保留最近一个，避免 pin 无限累积。
+    auto_pin: Mutex<Option<PathBuf>>,
 }
 
 impl CacheManager {
@@ -321,6 +354,8 @@ impl CacheManager {
         Ok(Arc::new(Self {
             config,
             entries: Mutex::new(HashMap::new()),
+            pins: Mutex::new(HashSet::new()),
+            auto_pin: Mutex::new(None),
         }))
     }
 
@@ -363,35 +398,31 @@ impl CacheManager {
         (entries.len(), entries.values().map(|m| m.total).sum())
     }
 
-    /// LRU：超限时删除已无使用者的旧缓存文件。
+    /// LRU：**仅当总占用超过 `max_bytes` 时**才删除已无使用者的旧缓存文件。
     ///
-    /// 返回清理掉的字节数。仍有使用者（代理会话未关闭）的缓存不会被删；
-    /// 若全是使用中的缓存则只记录日志、不做强删，等其释放后下次再清。
+    /// 返回清理掉的字节数。容量未超限时不清理任何缓存（包括已无使用者的）：
+    /// 磁盘缓存本就用于跨会话复用；而且「整文件缓存完成 → close 会话 → 切本地播放」后
+    /// 缓存 Arc 很快死亡，若无条件清理 dead 条目，下一次打开别的网盘文件就会把正在本地
+    /// 播放的 `.data` 删掉（Windows 上 mpv 占用时删失败还会留下无 meta 的孤儿大文件）。
+    ///
+    /// 超限时按最近使用时间从旧到新淘汰无人持有的**未固定**缓存；仍在使用的会话缓存
+    /// 与已固定（pin）的缓存不会被删（只记录日志，等其释放/解除固定后下次再清）。
     pub fn enforce_limit(&self) -> u64 {
         if self.config.max_bytes == 0 {
             return 0;
         }
         let mut entries = self.entries.lock().expect("cache entries poisoned");
-        // 先摘掉已经没人持有的项
-        let dead: Vec<String> = entries
-            .iter()
-            .filter(|(_, m)| m.weak.strong_count() == 0)
-            .map(|(k, _)| k.clone())
-            .collect();
-        let mut freed = 0u64;
-        for key in dead {
-            if let Some(meta) = entries.remove(&key) {
-                freed += remove_files(&meta.data_path, &meta.meta_path);
-            }
-        }
         let mut total: u64 = entries.values().map(|m| m.total).sum();
         if total <= self.config.max_bytes {
-            return freed;
+            // 未超限：保留全部缓存（含无人持有者），供跨会话复用 / 本地播放。
+            return 0;
         }
-        // 仍超限：按最近使用时间从旧到新淘汰无人持有的
+        let pins = self.pins.lock().expect("cache pins poisoned");
+        let auto = self.auto_pin.lock().expect("cache auto pin poisoned");
+        // 超限：按最近使用时间从旧到新淘汰无人持有且未固定的
         let mut candidates: Vec<(String, Instant, u64, PathBuf, PathBuf)> = entries
             .iter()
-            .filter(|(_, m)| m.weak.strong_count() == 0)
+            .filter(|(_, m)| m.weak.strong_count() == 0 && !is_protected(m, &pins, &auto))
             .map(|(k, m)| {
                 (
                     k.clone(),
@@ -403,6 +434,7 @@ impl CacheManager {
             })
             .collect();
         candidates.sort_by_key(|(_, at, _, _, _)| *at);
+        let mut freed = 0u64;
         for (key, _at, size, data_path, meta_path) in candidates {
             if total <= self.config.max_bytes {
                 break;
@@ -414,7 +446,7 @@ impl CacheManager {
         if total > self.config.max_bytes {
             wp_core::log_debug!(
                 "wp-stream",
-                "缓存超限但全部在使用中：{} > {}（等会话关闭后清理）",
+                "缓存超限但剩余为使用中/已固定项：{} > {}（等会话关闭或解除固定后清理）",
                 total,
                 self.config.max_bytes
             );
@@ -422,15 +454,118 @@ impl CacheManager {
         freed
     }
 
-    /// 删除指定 key 的缓存（播放结束可选清理）。
+    /// 固定一个缓存数据文件（如正在本地播放的 `.data`）：LRU 清理不会删除它，直到 [`unpin_path`](Self::unpin_path)。
+    ///
+    /// 返回该路径当前是否被缓存管理器跟踪（存在则已固定；不存在也会记住，后续命中同名缓存时仍受保护）。
+    pub fn pin_path(&self, data_path: &Path) -> bool {
+        let tracked = {
+            let entries = self.entries.lock().expect("cache entries poisoned");
+            entries.values().any(|m| m.data_path == data_path)
+        };
+        self.pins
+            .lock()
+            .expect("cache pins poisoned")
+            .insert(data_path.to_path_buf());
+        tracked
+    }
+
+    /// 解除 [`pin_path`](Self::pin_path) 的固定；同时会清掉匹配的「最近完成」自动固定槽位。
+    ///
+    /// 解除后若总占用已超 `max_bytes`，会立即按 LRU 清理无人持有的未固定缓存。
+    /// 返回该路径之前是否处于固定状态。
+    pub fn unpin_path(&self, data_path: &Path) -> bool {
+        let mut removed = self
+            .pins
+            .lock()
+            .expect("cache pins poisoned")
+            .remove(data_path);
+        {
+            let mut auto = self.auto_pin.lock().expect("cache auto pin poisoned");
+            if auto.as_deref() == Some(data_path) {
+                *auto = None;
+                removed = true;
+            }
+        }
+        if removed {
+            self.enforce_limit();
+        }
+        removed
+    }
+
+    /// 该数据文件当前是否受保护（显式 pin 或「最近完成」自动 pin）。
+    pub fn is_pinned(&self, data_path: &Path) -> bool {
+        let pins = self.pins.lock().expect("cache pins poisoned");
+        if pins.contains(data_path) {
+            return true;
+        }
+        let auto = self.auto_pin.lock().expect("cache auto pin poisoned");
+        auto.as_deref() == Some(data_path)
+    }
+
+    /// 当前所有受保护的数据文件路径（显式 pin ∪ 最近完成自动 pin）。
+    pub fn pinned_paths(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self
+            .pins
+            .lock()
+            .expect("cache pins poisoned")
+            .iter()
+            .cloned()
+            .collect();
+        if let Some(auto) = self
+            .auto_pin
+            .lock()
+            .expect("cache auto pin poisoned")
+            .clone()
+        {
+            if !out.contains(&auto) {
+                out.push(auto);
+            }
+        }
+        out
+    }
+
+    /// 自动固定「最近完成的全文件缓存」：由代理在完整缓存会话关闭时调用。
+    ///
+    /// 保护「缓存完成 → close → 切本地播放 `.data`」的窗口；只保留最近一个，
+    /// 下一个完整缓存关闭时自动让位（旧的变为可清理，超限时随即按 LRU 清理）。
+    /// 返回该路径当前是否被缓存管理器跟踪。
+    pub fn pin_latest_completed(&self, data_path: &Path) -> bool {
+        {
+            let mut auto = self.auto_pin.lock().expect("cache auto pin poisoned");
+            *auto = Some(data_path.to_path_buf());
+        }
+        let tracked = {
+            let entries = self.entries.lock().expect("cache entries poisoned");
+            entries.values().any(|m| m.data_path == data_path)
+        };
+        // 旧的自动固定已让位：若已超限，立即回收无人持有的未固定缓存。
+        self.enforce_limit();
+        tracked
+    }
+
+    /// 删除指定 key 的缓存（播放结束可选清理）。已固定（pin）的缓存不会被删除，返回 0。
     pub fn evict(&self, key: &str) -> u64 {
         let mut entries = self.entries.lock().expect("cache entries poisoned");
+        let protected = entries.get(key).map_or(false, |meta| {
+            let pins = self.pins.lock().expect("cache pins poisoned");
+            let auto = self.auto_pin.lock().expect("cache auto pin poisoned");
+            is_protected(meta, &pins, &auto)
+        });
+        if protected {
+            wp_core::log_debug!("wp-stream", "缓存已固定，跳过 evict：{key}");
+            return 0;
+        }
         if let Some(meta) = entries.remove(key) {
             remove_files(&meta.data_path, &meta.meta_path)
         } else {
             0
         }
     }
+}
+
+/// 该缓存项是否受保护（显式 pin 或最近完成自动 pin）。调用方持有 entries/pins/auto_pin 锁。
+fn is_protected(meta: &EntryMeta, pins: &HashSet<PathBuf>, auto: &Option<PathBuf>) -> bool {
+    pins.contains(&meta.data_path) || auto.as_deref() == Some(meta.data_path.as_path())
 }
 
 fn remove_files(data_path: &Path, meta_path: &Path) -> u64 {
@@ -721,6 +856,139 @@ mod tests {
         // 失败不会被永久化：下一次访问复位并重试成功
         entry.ensure_chunk(0, || async { Ok(()) }).await.unwrap();
         assert!(entry.is_complete());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 多线程下 32 个并发调用抢同一块：只能有 1 个真正 fetch，ready_chunks 也只能 +1。
+    /// （修复前「读状态 + 置 Loading」非原子，两个调用者可能同时看到 Missing 各下载一次，
+    /// ready_chunks 多加 → is_complete 可能提前为真。）
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_claim_fetches_and_counts_once() {
+        let dir = temp_dir("claim-race");
+        let mgr = CacheManager::new(cfg(&dir, 100, 0)).unwrap();
+        let entry = mgr.open("test", "/race.bin", 1000).unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..32 {
+            let e = entry.clone();
+            let c = counter.clone();
+            tasks.push(tokio::spawn(async move {
+                e.ensure_chunk(0, || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        tokio::task::yield_now().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        Ok(())
+                    }
+                })
+                .await
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 1, "同块并发只应下载一次");
+        assert_eq!(entry.ready_chunks(), 1, "ready_chunks 只能计一次");
+        assert_eq!(entry.chunk_state(0), ChunkState::Ready);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P1 回归：容量未超限时，open() 触发的 enforce_limit 不得清理无人持有的旧缓存
+    /// （否则「缓存完成 → close → 切本地播放 .data」后，下一次打开别的文件会把 .data 删掉）。
+    #[tokio::test]
+    async fn dead_entries_are_kept_until_over_limit() {
+        let dir = temp_dir("keep-dead");
+        let mgr = CacheManager::new(cfg(&dir, 100, 300)).unwrap();
+        let a = mgr.open("test", "/a.bin", 100).unwrap();
+        // 写满一块并落 meta（模拟已缓存部分数据、可跨会话复用的旧缓存）
+        a.write_chunk(0, vec![1u8; 100]).await.unwrap();
+        a.ensure_chunk(0, || async { Ok(()) }).await.unwrap();
+        let a_data = a.data_path().to_path_buf();
+        let a_meta = a.meta_path().to_path_buf();
+        drop(a);
+
+        // 未超限：打开新文件不应清掉无人持有但可跨会话复用的旧缓存
+        let b = mgr.open("test", "/b.bin", 100).unwrap();
+        assert!(a_data.exists(), "未超限时不应删除无使用者的缓存");
+        assert!(a_meta.exists(), "未超限时不应删除缓存 meta");
+        assert_eq!(mgr.tracked(), (2, 200));
+        assert_eq!(mgr.enforce_limit(), 0);
+        assert!(a_data.exists());
+        // 恰好等于上限（300 == 300）仍不应清理
+        let c = mgr.open("test", "/c.bin", 100).unwrap();
+        assert!(a_data.exists(), "恰好等于上限也不应删除缓存");
+        // 超限（400 > 300）：才按 LRU 淘汰最旧无人持有的 a
+        let d = mgr.open("test", "/d.bin", 100).unwrap();
+        assert!(!a_data.exists(), "超限后才按 LRU 淘汰最旧的 dead 条目");
+        assert!(!a_meta.exists());
+        assert!(b.data_path().exists() && c.data_path().exists() && d.data_path().exists());
+        assert_eq!(mgr.tracked(), (3, 300));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 显式 pin：无人持有但已固定的缓存不参与 LRU 清理（即使超限）；evict 也尊重 pin；
+    /// unpin 后若仍超限则立即按 LRU 清理掉它。
+    #[tokio::test]
+    async fn pinned_dead_entry_survives_lru_until_unpinned() {
+        let dir = temp_dir("pin");
+        let mgr = CacheManager::new(cfg(&dir, 100, 150)).unwrap();
+        let a = mgr.open("test", "/a.bin", 100).unwrap();
+        let a_data = a.data_path().to_path_buf();
+        drop(a);
+        assert!(!mgr.is_pinned(&a_data));
+        assert!(mgr.pin_path(&a_data), "路径应被缓存管理器跟踪");
+        assert!(mgr.is_pinned(&a_data));
+        assert_eq!(mgr.pinned_paths(), vec![a_data.clone()]);
+
+        // 打开 b 后超限（200 > 150）：a 已固定不淘汰，只剩使用中的 b 也不淘汰
+        let b = mgr.open("test", "/b.bin", 100).unwrap();
+        assert!(a_data.exists(), "已固定缓存不应被 LRU 淘汰");
+        assert_eq!(mgr.tracked(), (2, 200));
+        // 显式 evict 也尊重 pin
+        let a_key = cache_key("test", "/a.bin", 100);
+        assert_eq!(mgr.evict(&a_key), 0, "已固定缓存不应被 evict");
+        assert!(a_data.exists());
+
+        // 解除固定 → 仍超限 → 立即清理无人持有的 a
+        assert!(mgr.unpin_path(&a_data));
+        assert!(!a_data.exists(), "解除固定且超限后应被 LRU 清理");
+        assert!(!mgr.is_pinned(&a_data));
+        assert!(!mgr.unpin_path(&a_data), "重复解除应返回 false");
+        assert!(b.data_path().exists());
+        assert_eq!(mgr.tracked(), (1, 100));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 自动 pin「最近完成」：完成为 a 后打开 b（超限）不会删 a；b 也完成后自动 pin 让位给 b，
+    /// 旧的 a 随即按 LRU 清理，避免 pin 无限累积。
+    #[tokio::test]
+    async fn latest_completed_auto_pin_rotates_and_releases_old() {
+        let dir = temp_dir("auto-pin");
+        let mgr = CacheManager::new(cfg(&dir, 100, 150)).unwrap();
+        let a = mgr.open("test", "/a.bin", 100).unwrap();
+        let a_data = a.data_path().to_path_buf();
+        // 模拟整文件缓存完成 → close：a 进入「最近完成」自动 pin
+        assert!(mgr.pin_latest_completed(&a_data));
+        assert!(mgr.is_pinned(&a_data));
+        drop(a);
+        // 打开 b（200 > 150）：a 是最近完成自动 pin → 不淘汰
+        let b = mgr.open("test", "/b.bin", 100).unwrap();
+        let b_data = b.data_path().to_path_buf();
+        assert!(a_data.exists(), "最近完成的自动 pin 应保护本地播放的 .data");
+        // b 也完成并关闭 → 自动 pin 槽位让位给 b；旧的 a 变为可淘汰且超限 → 被清理
+        assert!(mgr.pin_latest_completed(&b_data));
+        assert!(!a_data.exists(), "自动 pin 让位后旧的最近完成缓存应被 LRU 清理");
+        assert!(!mgr.is_pinned(&a_data));
+        assert!(mgr.is_pinned(&b_data));
+        // 只有一个自动 pin 槽位：不会无限累积
+        assert_eq!(mgr.pinned_paths(), vec![b_data.clone()]);
+        // 解除后未超限：文件保留（供下次复用），显式 evict 才删除
+        drop(b);
+        assert!(mgr.unpin_path(&b_data));
+        assert!(b_data.exists(), "未超限时解除固定不应删除缓存");
+        let b_key = cache_key("test", "/b.bin", 100);
+        assert!(mgr.evict(&b_key) > 0);
+        assert!(!b_data.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

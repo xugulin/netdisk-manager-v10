@@ -33,7 +33,7 @@ mod proxy;
 pub mod range;
 mod upstream;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use wp_core::model::DirectLink;
@@ -52,7 +52,8 @@ pub use upstream::{
 pub struct StreamConfig {
     /// 缓存目录（建议 `数据/播放器/缓存/stream`；空 = 系统临时目录）。
     pub cache_dir: PathBuf,
-    /// 预读窗口（字节，按码率自适应前先用固定值）。0 = 关闭后台预读。
+    /// 预读窗口（字节，按码率自适应前先用固定值）。
+    /// 0 = 关闭后台预读的**总开关**（即使 `prefetch_all=true` 也不启动后台预读）。
     pub readahead_bytes: u64,
     /// 缓存上限（LRU 淘汰），0 = 不限制。
     pub max_cache_bytes: u64,
@@ -79,8 +80,20 @@ pub struct StreamConfig {
     pub seek_pause_ms: u64,
     /// 观测带宽低于该值（Mbps）判为弱网（默认 20.0）。
     pub adaptive_weak_mbps: f64,
-    /// 弱网时本会话预读窗口上限（默认 32MB）。
+    /// 弱网时本会话预读窗口上限（默认 32MB；仅 `prefetch_all=false` 的旧窗口语义生效）。
+    /// `prefetch_all=true` 时弱网仍会记录/降级统计，但不再限制全文件缓存（否则极慢链路永远缓存不完）。
     pub weak_readahead_bytes: u64,
+    /// 播放时默认持续缓存直到整个文件完成（task-29 用户要求）。
+    ///
+    /// `true`（默认）：后台预读不只限当前 `readahead_bytes` 窗口，而是从播放位置起环形覆盖
+    /// **所有**缺失块（先当前位置及之后，再回头补 seek 之前未缓存的块），直到
+    /// `cache.is_complete()`；瞬时失败 / 被 seek 取消的块会指数退避重试，不会永久跳过。
+    /// 仍受以下原规则约束：`readahead_bytes == 0`（显式关闭后台预读，不启动）、seek 暂停与
+    /// 代次取消、权限类 4xx 熔断、会话关闭；弱网降级窗口不再限制全文件缓存。
+    /// 对百度非会员等极慢链路，播放期间会一直缓存；缓存完整后可直接本地播放。
+    ///
+    /// `false`：保留旧语义，只预取 `effective_readahead` 窗口内的块（弱网自动降窗）。
+    pub prefetch_all: bool,
     /// 上游权限类 4xx 连续失败熔断阈值（默认 2；0 = 关闭熔断）。
     ///
     /// 同一会话连续 N 个分块因 401/403/410（权限/链接失效类）失败 → 会话 `fatal`：
@@ -111,6 +124,7 @@ impl Default for StreamConfig {
             seek_pause_ms: 400,
             adaptive_weak_mbps: 20.0,
             weak_readahead_bytes: 32 * 1024 * 1024,
+            prefetch_all: true,
             failure_breaker_threshold: 2,
         }
     }
@@ -276,7 +290,42 @@ impl StreamProxy {
         inner.cache_snapshot(token)
     }
 
+    /// 固定一个缓存数据文件（通常是整文件缓存完成、切本地播放用的 `.data`）：
+    /// 固定期间 LRU 容量清理不会删除它。停止本地播放/切换文件时调用 [`unpin_cache`](Self::unpin_cache)。
+    ///
+    /// 说明：整文件缓存完成后调用 [`close`](Self::close) 会自动把该缓存设为「最近完成」自动 pin
+    /// （只保留最近一个，下一个完整缓存关闭时自动让位），因此即使调用方不显式 pin，
+    /// 「完成 → close → 本地播放」的 `.data` 也不会在容量未超限时被下一次 open 清掉。
+    /// 返回该路径当前是否被缓存管理器跟踪。
+    pub fn pin_cache(&self, data_path: &Path) -> bool {
+        self.inner
+            .get()
+            .map(|inner| inner.pin_cache(data_path))
+            .unwrap_or(false)
+    }
+
+    /// 解除 [`pin_cache`](Self::pin_cache) 的固定（同时清除匹配的「最近完成」自动 pin）。
+    /// 若此时总占用已超 `max_cache_bytes`，会立即做一次 LRU 清理，可能删除该数据文件。
+    /// 返回该路径之前是否处于固定状态。
+    pub fn unpin_cache(&self, data_path: &Path) -> bool {
+        self.inner
+            .get()
+            .map(|inner| inner.unpin_cache(data_path))
+            .unwrap_or(false)
+    }
+
+    /// 该缓存数据文件当前是否受保护（显式 [`pin_cache`](Self::pin_cache) 或「最近完成」自动 pin）。
+    pub fn is_cache_pinned(&self, data_path: &Path) -> bool {
+        self.inner
+            .get()
+            .map(|inner| inner.is_cache_pinned(data_path))
+            .unwrap_or(false)
+    }
+
     /// 关闭流（停止预读、释放缓存项引用；缓存文件保留给下次命中）。
+    ///
+    /// 若关闭时整个文件已缓存完成，该缓存会被自动固定为「最近完成」缓存
+    /// （保护「完成 → close → 本地播放 `.data`」窗口；见 [`pin_cache`](Self::pin_cache)）。
     pub fn close(&self, token: &str) {
         if let Some(inner) = self.inner.get() {
             inner.close(token);

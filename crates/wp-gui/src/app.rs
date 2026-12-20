@@ -3035,6 +3035,7 @@ impl eframe::App for App {
         self.frames += 1;
         self.poll_events();
         self.player.tick(&ctx);
+        self.check_proxy_cache_wait();
         self.tick_transfers(false);
         self.poll_logs();
         self.thumbs.pump(&ctx);

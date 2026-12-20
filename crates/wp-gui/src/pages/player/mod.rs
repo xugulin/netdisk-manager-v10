@@ -31,6 +31,7 @@ use crate::app::{App, Event, FilePickerPurpose, Page, ToastKind};
 use crate::theme::{self, Theme};
 use crate::widgets;
 use egui::{Align, Color32, Layout, RichText, Sense, Ui, Vec2};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -139,6 +140,111 @@ pub fn hls_timeout_hint_due(
             state,
             PlayerState::Opening | PlayerState::Seeking | PlayerState::Buffering
         )
+}
+
+// ─────────────────────── 弱网「整片缓存后本地播放」（task-29）判定 ───────────────────────
+
+/// 自动「暂停在线播放 → 后台整片缓存」的码率阈值：实测带宽 < 视频码率 × 55%。
+///
+/// 背景（百度非会员实测）：10 分钟 809MB 视频码率约 10.8Mbps，非会员直链只有
+/// 0.34–1.31Mbps（≈码率 3%–12%），在线边下边播物理上不可能流畅；此时不如暂停在线播放、
+/// 让 wp-stream 后台把整片缓存到本地，完成后切本地播放。
+pub const CACHE_WAIT_RATIO: f64 = 0.55;
+
+/// 是否满足「码率差过大 → 暂停在线、后台整片缓存」条件（纯函数，可单测）。
+///
+/// 必须同时满足：
+/// * `proxy_bandwidth_hint`：已经出现「代理流带宽不足」提示（连续缓冲 ≥8s 或打开/跳转超时 ≥10s），
+///   避免刚起播/seek 后的瞬时抖动误触发；
+/// * `has_downloaded`：本会话确实从上游下载到过字节（全 0 时只是「打不开/卡住」，不该据此开始长等待）；
+/// * `content_bps > 0`：已知视频码率；
+/// * `measured_bps < content_bps * 0.55`：实测带宽不到码率 55%（严重不足，连预读都追不上）。
+pub fn cache_wait_due(
+    content_bps: f64,
+    measured_bps: f64,
+    has_downloaded: bool,
+    proxy_bandwidth_hint: bool,
+) -> bool {
+    proxy_bandwidth_hint
+        && has_downloaded
+        && content_bps.is_finite()
+        && content_bps > 0.0
+        && measured_bps.is_finite()
+        && measured_bps < content_bps * CACHE_WAIT_RATIO
+}
+
+/// 综合实测带宽（bit/s）：最近窗口速率与会话累计平均取**较小值**。
+///
+/// * 不会被开头的突发/券加速窗口长期抬高（券到期后掉到 0.34Mbps 仍能识别）；
+/// * 也不会因块粒度计数的一次尖峰而高估当前网速（`downloaded` 只在整块 4MiB 落盘后才增加，
+///   短窗口会出现「长时间 0 → 块完成瞬间 4–16Mbps」的假速率，所以窗口取足够长并把累计均值当上限）。
+/// * 最近窗口样本不足时退回会话累计平均（旧行为）。
+pub fn effective_rate_bps(avg_bps: f64, recent_bps: Option<f64>) -> f64 {
+    match recent_bps {
+        Some(recent) => recent.min(avg_bps.max(0.0)),
+        None => avg_bps,
+    }
+}
+
+/// 按「已就绪块数 × chunk 字节」估算已缓存字节数（只用于进度显示，上限为文件总字节）。
+pub fn cache_wait_buffered_bytes(total: u64, chunk_bytes: u64, ready_chunks: usize) -> u64 {
+    if total == 0 || chunk_bytes == 0 {
+        return 0;
+    }
+    (ready_chunks as u128)
+        .saturating_mul(chunk_bytes as u128)
+        .min(total as u128) as u64
+}
+
+/// 缓存进度百分比（0~100；总字节未知返回 0）。
+pub fn cache_wait_percent(buffered: u64, total: u64) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    (buffered as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+}
+
+/// 由「最近窗口采样」估算上游实测下载速率（bit/s）。
+///
+/// `samples` 为按时间升序的 `(采样时刻, 累计下载字节)`。只采用 `now` 之前 `window` 内的样本；
+/// 样本时间跨度不足 `min_span` 时返回 `None`（调用方回退到会话累计平均，避免开头的瞬时值误判）。
+/// 注意：跨度足够但下载字节没有增长时返回 `Some(0.0)` —— 那是「已经卡死」，本身是弱网证据。
+pub fn recent_download_bps(
+    samples: &VecDeque<(Instant, u64)>,
+    now: Instant,
+    window: Duration,
+    min_span: Duration,
+) -> Option<f64> {
+    let first = samples
+        .iter()
+        .find(|(t, _)| now.saturating_duration_since(*t) <= window)?;
+    let last = samples.back()?;
+    let (t0, b0) = *first;
+    let (t1, b1) = *last;
+    let span = t1.saturating_duration_since(t0).as_secs_f64();
+    if span < min_span.as_secs_f64() || span <= 0.0 {
+        return None;
+    }
+    let delta = b1.saturating_sub(b0);
+    Some(delta as f64 * 8.0 / span)
+}
+
+/// 估算等待时长文案（纯函数）：秒 → 「X 小时 Y 分」/「Y 分 Z 秒」/「Z 秒」。
+pub fn format_wait_duration(secs: f64) -> String {
+    let s = if secs.is_finite() { secs.max(0.0).round() as u64 } else { 0 };
+    if s >= 3600 {
+        let h = s / 3600;
+        let m = (s % 3600) / 60;
+        if m > 0 {
+            format!("{h} 小时 {m} 分")
+        } else {
+            format!("{h} 小时")
+        }
+    } else if s >= 60 {
+        format!("{} 分 {} 秒", s / 60, s % 60)
+    } else {
+        format!("{s} 秒")
+    }
 }
 
 /// 当前网盘播放目标（链接过期时重新取链 + 续播用）。
@@ -484,6 +590,25 @@ pub struct PlayerUi {
     pub hls_bandwidth_hint: bool,
     /// 代理流带宽不足提示（实测下载速率明显低于文件码率，持续缓冲/打开超时）
     pub proxy_bandwidth_hint: bool,
+    /// 弱网码率差过大时：已暂停在线播放、后台缓存整文件，缓存完成后自动切本地播放（task-29）
+    pub cache_wait: bool,
+    pub cache_wait_buffered: u64,
+    pub cache_wait_total: u64,
+    /// 弱网判定：最近窗口的「(采样时刻, 累计下载字节)」采样（只保留最近 120s，覆盖多个 4MiB 块）。
+    ///
+    /// 会话累计平均带宽会被开头的突发/券加速窗口长期抬高（例如券到期后掉到 0.34Mbps，
+    /// 累计平均仍可能 ≥ 码率 55% → 永不触发缓存等待）；这里按最近窗口速率判定更贴近当下链路，
+    /// 但 `downloaded` 只在整块完成后增加，窗口需足够长并与累计平均取较小值（见 `effective_rate_bps`）。
+    cache_rate_samples: VecDeque<(Instant, u64)>,
+    /// 最近窗口实测上游下载速率（bit/s）；样本跨度不足时为 None（回退到会话累计平均）。
+    cache_recent_bps: Option<f64>,
+    /// 最近一次弱网判定采用的实测带宽（bit/s；最近窗口速率与会话累计平均取较小值）。
+    /// `proxy_bandwidth_text` 展示与 ETA 估算都用它，保证「提示的实测值」与判定一致。
+    pub proxy_measured_bps: f64,
+    /// 进入整片缓存等待的时刻与当时已缓存字节：用于按「等待期增量/时长」估算 ETA。
+    /// （wp-stream 的 downloaded/buffered 只在整块 4MiB 落盘后增加，短窗口速率会剧烈尖峰。）
+    cache_wait_started_at: Option<Instant>,
+    cache_wait_start_bytes: u64,
     /// 连续「部分缓冲」事件起点（`PlayerEvent::Buffering` 的 0<pct<100 期间）
     buffering_event_since: Option<Instant>,
     /// 最近一次 seek 时间（去抖：seek 后 3s 内不判带宽不足）
@@ -540,6 +665,14 @@ impl PlayerUi {
             fatal_hint: None,
             hls_bandwidth_hint: false,
             proxy_bandwidth_hint: false,
+            cache_wait: false,
+            cache_wait_buffered: 0,
+            cache_wait_total: 0,
+            cache_rate_samples: VecDeque::new(),
+            cache_recent_bps: None,
+            proxy_measured_bps: 0.0,
+            cache_wait_started_at: None,
+            cache_wait_start_bytes: 0,
             buffering_event_since: None,
             last_seek_at: None,
             last_progress_at: None,
@@ -678,6 +811,10 @@ impl PlayerUi {
         // 切换媒体：重置 HLS 提示计时（8s 缓冲 / 10s 跳转超时）
         self.hls_bandwidth_hint = false;
         self.proxy_bandwidth_hint = false;
+        self.cache_wait = false;
+        self.cache_wait_buffered = 0;
+        self.cache_wait_total = 0;
+        self.reset_rate_sampling();
         self.hls_timeout_hint = false;
         self.buffering_event_since = None;
         self.last_seek_at = None;
@@ -774,6 +911,15 @@ impl PlayerUi {
         }
     }
 
+    /// 清空弱网速率采样/缓存等待估算（切换媒体、停止、关闭、关闭流会话时调用）。
+    fn reset_rate_sampling(&mut self) {
+        self.cache_rate_samples.clear();
+        self.cache_recent_bps = None;
+        self.proxy_measured_bps = 0.0;
+        self.cache_wait_started_at = None;
+        self.cache_wait_start_bytes = 0;
+    }
+
     /// 关闭当前媒体（回到空态；保留面板偏好与真实引擎/渲染桥）。
     pub fn close(&mut self) {
         if let Some(engine) = self.active_engine() {
@@ -804,10 +950,52 @@ impl PlayerUi {
         self.fatal_hint = None;
         self.hls_bandwidth_hint = false;
         self.proxy_bandwidth_hint = false;
+        self.cache_wait = false;
+        self.cache_wait_buffered = 0;
+        self.cache_wait_total = 0;
+        self.reset_rate_sampling();
         self.buffering_event_since = None;
         self.last_seek_at = None;
         self.last_progress_at = None;
         self.hls_timeout_hint = false;
+        self.subtitle.reset();
+    }
+
+    /// 停止并清空画面（task-29）：点「停止」后不再把 mpv 最后一帧留在视频区；
+    /// 保留真实引擎/渲染桥与音量、倍速等偏好；流会话由 App 在 Stop 动作里关闭。
+    pub fn stop_clear(&mut self) {
+        if let Some(engine) = self.active_engine() {
+            let _ = engine.command(PlayerCommand::Stop);
+        }
+        if self.backend == EngineBackend::Mock {
+            self.engine = None;
+        }
+        self.media_open = false;
+        self.backend = EngineBackend::Mock;
+        self.source = None;
+        self.source_label.clear();
+        self.snapshot = PlaybackSnapshot::default();
+        self.position = 0.0;
+        self.duration = 0.0;
+        self.buffering_pct = 0;
+        self.playing = false;
+        self.first_frame = false;
+        self.chrome.clear_hover();
+        self.error = None;
+        self.engine_note = None;
+        self.network = None;
+        self.proxy_diag = None;
+        self.fatal_hint = None;
+        self.hls_bandwidth_hint = false;
+        self.proxy_bandwidth_hint = false;
+        self.cache_wait = false;
+        self.cache_wait_buffered = 0;
+        self.cache_wait_total = 0;
+        self.reset_rate_sampling();
+        self.hls_timeout_hint = false;
+        self.buffering_event_since = None;
+        self.last_seek_at = None;
+        self.last_progress_at = None;
         self.subtitle.reset();
     }
 
@@ -954,11 +1142,15 @@ impl PlayerUi {
             (Some(n), d) if n.size > 0 && d > 1.0 => n.size as f64 * 8.0 / d,
             _ => 0.0,
         };
-        let measured_bps = self
+        // 实测带宽 = min(最近窗口速率, 会话累计平均)：能识别开头突发/券到期后的真实降速，
+        // 又不被整块落盘的瞬时尖峰高估；窗口样本不足时回退到会话累计平均（与旧行为一致）。
+        let avg_bps = self
             .proxy_diag
             .as_ref()
             .map(|d| d.bitrate_bps)
             .unwrap_or(0.0);
+        let measured_bps = effective_rate_bps(avg_bps, self.cache_recent_bps);
+        self.proxy_measured_bps = measured_bps;
         let low_rate = measured_bps > 0.0 && measured_bps < content_bps * 1.15;
         let proxy_bw_due = is_proxy
             && content_bps > 0.0
@@ -984,19 +1176,120 @@ impl PlayerUi {
         self.proxy_bandwidth_hint = proxy_bw_due;
     }
 
-    /// 代理流带宽不足提示文案（实测 Mbps / 视频码率 Mbps）。
-    pub fn proxy_bandwidth_text(&self) -> Option<String> {
-        let n = self.network.as_ref()?;
-        let content = if self.duration > 1.0 && n.size > 0 {
-            n.size as f64 * 8.0 / self.duration / 1e6
+    /// 进入整片缓存等待后的平均落盘速率（bit/s）：等待期新增已缓存字节 × 8 / 等待时长。
+    ///
+    /// 为什么不用短瞬时窗口：wp-stream 的 `downloaded`/`buffered` 只在**整块 4MiB 落盘后**才增加
+    /// （0.34Mbps 下约 98s 一块）。短窗口会出现「长时间 0 → 块完成瞬间 4–16Mbps 尖峰」的假速率，
+    /// ETA 会乐观十几倍；按「进入等待后的增量/时长」则随进度平滑收敛到真实均速。
+    /// 进入等待 <10s 或尚无新块落盘时返回 None（不瞎猜）。
+    fn cache_wait_avg_bps(&self) -> Option<f64> {
+        let started = self.cache_wait_started_at?;
+        let elapsed = started.elapsed().as_secs_f64();
+        if elapsed < 10.0 {
+            return None;
+        }
+        let gained = self
+            .cache_wait_buffered
+            .saturating_sub(self.cache_wait_start_bytes);
+        if gained == 0 {
+            return None;
+        }
+        let bps = gained as f64 * 8.0 / elapsed;
+        if bps.is_finite() && bps > 0.0 {
+            Some(bps)
         } else {
-            0.0
-        };
-        let measured = self
+            None
+        }
+    }
+
+    /// 剩余缓存时间估算（秒）：剩余字节 × 8 / 等待期平均落盘速率；未知/已缓存完返回 None 或 0。
+    ///
+    /// 用等待期平均落盘速率而不是会话累计平均/瞬时窗口，避免开头突发或整块尖峰导致 ETA 严重失真。
+    pub fn cache_wait_eta_secs(&self) -> Option<f64> {
+        let remaining = self.cache_wait_total.saturating_sub(self.cache_wait_buffered);
+        if remaining == 0 {
+            return Some(0.0);
+        }
+        let bps = self.cache_wait_avg_bps()?;
+        // 上限 30 天：防止实测值极小/抖动时显示荒谬的天文数字。
+        Some((remaining as f64 * 8.0 / bps).clamp(0.0, 30.0 * 24.0 * 3600.0))
+    }
+
+    /// 记录一次上游下载字节采样，更新 `cache_recent_bps`，返回当前用于弱网判定的实测速率（bit/s）。
+    ///
+    /// 采样点按 ≥150ms 间隔入队，只保留最近 120s（需覆盖多个 4MiB 块的落盘周期）；窗口内时间跨度
+    /// 不足 10s 时回退到会话累计平均。实测速率取「最近窗口速率 与 会话累计平均 的较小值」
+    /// （见 [`effective_rate_bps`]），避免短窗口块粒度尖峰把网速高估。
+    fn update_recent_rate_sample(&mut self, now: Instant, downloaded: u64) -> f64 {
+        const WINDOW: Duration = Duration::from_secs(120);
+        const MIN_SPAN: Duration = Duration::from_secs(10);
+        const MIN_INTERVAL: Duration = Duration::from_millis(150);
+        if self
+            .cache_rate_samples
+            .back()
+            .map_or(true, |(t, _)| now.saturating_duration_since(*t) >= MIN_INTERVAL)
+        {
+            self.cache_rate_samples.push_back((now, downloaded));
+        }
+        while self.cache_rate_samples.len() > 2
+            && self
+                .cache_rate_samples
+                .front()
+                .is_some_and(|(t, _)| now.saturating_duration_since(*t) > WINDOW)
+        {
+            self.cache_rate_samples.pop_front();
+        }
+        self.cache_recent_bps =
+            recent_download_bps(&self.cache_rate_samples, now, WINDOW, MIN_SPAN);
+        let avg = self
             .proxy_diag
             .as_ref()
-            .map(|d| d.bitrate_bps / 1e6)
+            .map(|d| d.bitrate_bps)
             .unwrap_or(0.0);
+        effective_rate_bps(avg, self.cache_recent_bps)
+    }
+
+    /// 代理流带宽不足提示文案（实测 Mbps / 视频码率 Mbps）。
+    ///
+    /// `cache_wait` 时返回「已暂停在线播放、后台整片缓存」文案（含进度与 ETA）—— 不要在这里
+    /// 再说「正在缓冲/暂停等待缓冲」，那会与「正在后台缓存」的实际状态矛盾。
+    pub fn proxy_bandwidth_text(&self) -> Option<String> {
+        let content = match &self.network {
+            Some(n) if self.duration > 1.0 && n.size > 0 => n.size as f64 * 8.0 / self.duration / 1e6,
+            _ => 0.0,
+        };
+        let fallback = if self.proxy_measured_bps > 0.0 {
+            self.proxy_measured_bps / 1e6
+        } else {
+            self.proxy_diag
+                .as_ref()
+                .map(|d| d.bitrate_bps / 1e6)
+                .unwrap_or(0.0)
+        };
+        // cache_wait 时展示「进入等待后的平均落盘速率」（块粒度计数下瞬时速率不可靠）；
+        // 尚未攒够样本时退回弱网判定用的实测值。
+        let measured = if self.cache_wait_total > 0 && self.cache_wait_started_at.is_some() {
+            self.cache_wait_avg_bps()
+                .map(|b| b / 1e6)
+                .unwrap_or(fallback)
+        } else {
+            fallback
+        };
+        if self.cache_wait {
+            let pct = cache_wait_percent(self.cache_wait_buffered, self.cache_wait_total);
+            let mb = |n: u64| n as f64 / 1048576.0;
+            let mut text = format!(
+                "⚠ 在线带宽远低于码率（实测约 {measured:.1} / 视频约 {content:.1} Mbps）：已暂停在线播放，后台整片缓存 {:.0}MB/{:.0}MB（{pct:.0}%）",
+                mb(self.cache_wait_buffered),
+                mb(self.cache_wait_total),
+            );
+            if let Some(eta) = self.cache_wait_eta_secs() {
+                text.push_str(&format!("，预计还需 {}", format_wait_duration(eta)));
+            }
+            text.push_str("；完成后自动从当前进度切本地播放（点「停止」可取消）");
+            return Some(text);
+        }
+        let _n = self.network.as_ref()?;
         if content > 0.0 && measured > 0.0 {
             Some(format!(
                 "⚠ 网盘带宽不足：实测约 {measured:.1} Mbps，视频码率约 {content:.1} Mbps，正在缓冲…"
@@ -1011,12 +1304,29 @@ impl PlayerUi {
     }
 
     pub fn set_volume(&mut self, volume: f64) {
-        self.volume = volume.clamp(0.0, 100.0);
+        let mut v = volume.clamp(0.0, 100.0);
+        // 滑块最左端 ~1% 内吸附到 0：避免「看起来拖到底/点了最左端」却停在 0.5%（听不见又没静音，
+        // 取消静音时也走不到「恢复默认音量」分支；实测点在轨道左缘会得到 0.56%）。
+        if v < 1.0 {
+            v = 0.0;
+        }
+        self.volume = v;
+        // 交互修复（task-29）：静音状态下拖动/点击音量条 → 以用户设置的音量为准并自动取消静音。
+        // 旧行为只发 SetVolume 而 muted 仍为 true：滑块画在 0、听不到声音，看起来「拖了没用」。
+        if self.volume > 0.0 && self.muted {
+            self.muted = false;
+            self.send(PlayerCommand::SetMuted(false));
+        }
         self.send(PlayerCommand::SetVolume(self.volume));
     }
 
     pub fn toggle_mute(&mut self) {
         self.muted = !self.muted;
+        // 音量被拖到 0 后再点「取消静音」：恢复一个可听的默认音量（50%），否则仍无声。
+        if !self.muted && self.volume <= 0.0 {
+            self.volume = 50.0;
+            self.send(PlayerCommand::SetVolume(self.volume));
+        }
         self.send(PlayerCommand::SetMuted(self.muted));
     }
 
@@ -1082,7 +1392,9 @@ impl PlayerUi {
         snap.speed = self.speed;
         snap.volume = self.volume;
         snap.muted = self.muted;
-        self.buffering_pct = buffered_percent(&snap);
+        // 真实引擎（libmpv）没有 buffered 范围时显示 0%，不再套用 Mock 的「假装已缓冲 120s」回退
+        // （否则 cache_wait 时会出现「缓存 0MB / 缓冲 28%」的自相矛盾读数）。
+        self.buffering_pct = buffered_percent(&snap, self.backend == EngineBackend::Mock);
         self.snapshot = snap;
         self.playing = matches!(
             self.snapshot.state,
@@ -1092,6 +1404,9 @@ impl PlayerUi {
         self.update_hls_bandwidth_hint();
         if self.playing {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.cache_wait {
+            // 暂停后仍要刷新整片缓存进度/ETA（app 的 600ms 兜底太粗）。
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 
@@ -1237,11 +1552,20 @@ impl PlayerUi {
     /// 指定全屏状态的快捷键处理（独立窗口用自身的 `fullscreen` 状态调用）。
     pub fn handle_keys_with(&self, ctx: &egui::Context, fullscreen: bool) -> Vec<PlayerAction> {
         let mut actions = Vec::new();
-        if !self.has_media() {
-            return actions;
-        }
+        // 修复（task-29）：停止后 media_open=false，旧代码在这里直接 return，导致全屏下按 Esc/F
+        // 无法退出全屏（空态又没有控制条），用户被困在全屏。退出全屏键不依赖「有媒体」。
+        let has_media = self.has_media();
         ctx.input_mut(|i| {
             let mut hit = |mods: egui::Modifiers, key: egui::Key| i.consume_key(mods, key);
+            if fullscreen && hit(egui::Modifiers::NONE, egui::Key::Escape) {
+                actions.push(PlayerAction::ExitFullscreen);
+            }
+            if !has_media {
+                if fullscreen && hit(egui::Modifiers::NONE, egui::Key::F) {
+                    actions.push(PlayerAction::ToggleFullscreen);
+                }
+                return;
+            }
             if hit(egui::Modifiers::NONE, egui::Key::Space) {
                 actions.push(PlayerAction::TogglePlay);
             }
@@ -1276,9 +1600,6 @@ impl PlayerUi {
             if hit(egui::Modifiers::NONE, egui::Key::N) {
                 actions.push(PlayerAction::ToggleLeftNav);
             }
-            if fullscreen && hit(egui::Modifiers::NONE, egui::Key::Escape) {
-                actions.push(PlayerAction::ExitFullscreen);
-            }
         });
         actions
     }
@@ -1296,8 +1617,8 @@ fn make_event_handler(tx: Arc<Mutex<Sender<Event>>>, ctx: Option<egui::Context>)
     })
 }
 
-/// 计算已缓冲百分比（Mock 用「当前位置 +120s」模拟，真实引擎用 BufferedRange）。
-fn buffered_percent(snap: &PlaybackSnapshot) -> u8 {
+/// 计算已缓冲百分比（真实引擎用 BufferedRange；仅 Mock 在无范围时用「当前位置 +120s」模拟）。
+fn buffered_percent(snap: &PlaybackSnapshot, mock_fallback: bool) -> u8 {
     let Some(duration) = snap.duration_secs.filter(|d| *d > 0.0) else {
         return 0;
     };
@@ -1308,7 +1629,7 @@ fn buffered_percent(snap: &PlaybackSnapshot) -> u8 {
             covered += (range.end_secs - range.start_secs.max(pos)).max(0.0);
         }
     }
-    if covered <= 0.0 {
+    if covered <= 0.0 && mock_fallback {
         // 演示引擎：假装已缓冲未来 120 秒
         covered = (pos + 120.0).min(duration) - pos;
     }
@@ -1518,6 +1839,8 @@ impl App {
             self.stream_proxy.close(&token);
             wp_core::log_info!("播放器", "已关闭代理流会话 token={token}");
         }
+        // 会话结束：清空弱网速率采样（下一次远端会话重新累计），避免旧会话速率影响新判定/ETA。
+        self.player.reset_rate_sampling();
     }
 
     /// 用户点击「重试」：丢弃旧代理会话 → 全新 `resolve_playback`（新会话自动重置 fatal）。
@@ -2098,8 +2421,8 @@ impl App {
         let t = self.theme;
         let mut actions: Vec<PlayerAction> = Vec::new();
 
-        // 快捷键只消费当前 viewport 的输入
-        if self.player.has_media() && !ctx.egui_wants_keyboard_input() {
+        // 快捷键只消费当前 viewport 的输入；全屏空态（停止后）仍要能用 Esc/F 退出全屏。
+        if (self.player.has_media() || state.fullscreen) && !ctx.egui_wants_keyboard_input() {
             actions.extend(self.player.handle_keys_with(&ctx, state.fullscreen));
         }
         if state.fullscreen && self.player.has_media() {
@@ -2271,6 +2594,18 @@ impl App {
             if !side_visible && !auto_hidden {
                 fs_panel_handle(&ctx, &t, &mut actions);
             }
+        }
+
+        if state.fullscreen && !has_media {
+            // 停止后全屏空态：给一个可见的「退出全屏」入口（Esc / F 也可）。
+            egui::Area::new(egui::Id::unique("indep_fs_empty_exit"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::LEFT_TOP, egui::vec2(12.0, 10.0))
+                .show(&ctx, |ui| {
+                    if widgets::secondary_button(ui, &t, "⛶ 退出全屏（Esc）").clicked() {
+                        actions.push(PlayerAction::ExitFullscreen);
+                    }
+                });
         }
 
         // 独立窗口自己的 UI 动作：顶栏/底栏/全屏作用于独立窗口；其余交给 App 统一处理。
@@ -2510,6 +2845,126 @@ impl App {
     }
 
     /// 应用一批播放器 UI 动作（页面/快捷键统一出口）。
+    /// task-29：百度非会员等链路的实测带宽远低于视频码率时，在线“边下边播”物理上不可能流畅；
+    /// 自动暂停在线播放，交给 wp-stream 继续后台缓存整个文件（prefetch_all），缓存完整后
+    /// 自动切换到本地缓存文件播放（离线同款流畅）；不改变任何会员/券/限速绕过逻辑。
+    pub fn check_proxy_cache_wait(&mut self) {
+        // 每帧记录最近窗口实测下载速率（即使尚未进入 cache_wait）：既能识别「开头突发/券到期后
+        // 真实降速」，也供 tick 的带宽不足提示复用。app.rs 在本函数**之后**才刷新 proxy_diag，
+        // 因此这里读到的是上一帧的 downloaded（滞后一帧，对 8s 窗口判定无影响）。
+        let Some(token) = self.stream_token.clone() else {
+            self.player.cache_recent_bps = None;
+            self.player.cache_rate_samples.clear();
+            return;
+        };
+        let now = Instant::now();
+        let (downloaded, avg_bps, buffered) = match self.player.proxy_diag.as_ref() {
+            Some(d) => (d.downloaded, d.bitrate_bps, d.buffered),
+            None => (0, 0.0, 0),
+        };
+        let measured_bps = self.player.update_recent_rate_sample(now, downloaded);
+        let has_downloaded = downloaded > 0 || avg_bps > 0.0;
+        let (net_size, content_bps) = match self.player.network.as_ref() {
+            Some(n) if !n.is_hls() && n.size > 0 && self.player.duration > 1.0 => {
+                (n.size, n.size as f64 * 8.0 / self.player.duration)
+            }
+            // HLS 直连（无代理缓存）、大小/时长未知：不进入整片缓存流程。
+            _ => return,
+        };
+        if !self.player.cache_wait
+            && cache_wait_due(
+                content_bps,
+                measured_bps,
+                has_downloaded,
+                self.player.proxy_bandwidth_hint,
+            )
+        {
+            self.player.cache_wait = true;
+            self.player.cache_wait_total = net_size;
+            self.player.cache_wait_buffered = buffered;
+            // ETA 以「进入等待后的新增落盘字节 / 等待时长」估算（块粒度计数下短窗口速率不可靠）。
+            self.player.cache_wait_started_at = Some(now);
+            self.player.cache_wait_start_bytes = buffered;
+            let resume_from = self.player.position;
+            let _ = self.player.send(PlayerCommand::Pause);
+            wp_core::log_info!(
+                "播放器",
+                "弱网码率差过大（实测 {:.2} Mbps vs 视频 {:.2} Mbps，阈值 <{:.0}%）：已暂停在线播放（当前 {:.1}s），后台缓存整文件，完成后自动从当前进度本地播放",
+                measured_bps / 1e6,
+                content_bps / 1e6,
+                CACHE_WAIT_RATIO * 100.0,
+                resume_from
+            );
+        }
+        if !self.player.cache_wait {
+            return;
+        }
+        let Some(snap) = self.stream_proxy.cache_snapshot(&token) else {
+            return;
+        };
+        let total_chunks = snap.ready.len();
+        let ready_chunks = snap.ready.iter().filter(|x| **x).count();
+        self.player.cache_wait_total = snap.total;
+        self.player.cache_wait_buffered =
+            cache_wait_buffered_bytes(snap.total, snap.chunk_bytes, ready_chunks);
+        if total_chunks == 0 || ready_chunks != total_chunks || snap.total == 0 {
+            return;
+        }
+        // 全部块 Ready 且缓存文件长度等于总字节才切本地（避免播出稀疏空洞/半截文件）。
+        let data_path = snap.data_path.clone();
+        let data_ok = std::fs::metadata(&data_path)
+            .map(|m| m.is_file() && m.len() == snap.total)
+            .unwrap_or(false);
+        if !data_ok {
+            wp_core::log_warn!(
+                "播放器",
+                "后台缓存块已全部就绪，但缓存文件缺失/大小不符（{}，期望 {} 字节），暂不切换本地播放",
+                data_path.display(),
+                snap.total
+            );
+            return;
+        }
+        // 缓存完成：关闭在线代理会话 → 切到本地缓存文件；保留原显示名、当前播放进度与全屏状态。
+        // （不能直接用 open_player_local_file：它按文件名生成 label，会显示成 `<hash>-<size>-名.mp4.data`，
+        //  且 position 归 0；这里改走带 label 的 open_player，并在首帧后用 pending_seek 续播。）
+        let resume_at = self.player.position;
+        let was_fullscreen = self.player.fullscreen;
+        let orig_label = self.player.source_label.trim().to_string();
+        let label = if orig_label.is_empty() {
+            "本地缓存".to_string()
+        } else {
+            format!("{orig_label} · 本地缓存")
+        };
+        self.player.cache_wait = false;
+        self.close_stream_session();
+        self.remote_target = None;
+        self.remote_retried = false;
+        self.proxy_hint_shown = false;
+        wp_core::log_info!(
+            "播放器",
+            "后台缓存完成（{} 字节，{} 块），自动切换到本地缓存播放：{}（从 {:.1}s 续播，fullscreen={}）",
+            snap.total,
+            total_chunks,
+            data_path.display(),
+            resume_at,
+            was_fullscreen
+        );
+        // 若 AI 字幕只是排队（gen_deferred）：同步排队目标为「原名 · 本地缓存」，
+        // 否则 open_player 会因 label 变化把已排队的字幕任务 cancel 掉（B14）。
+        if self.player.ai.gen_deferred {
+            self.player.ai.gen_target = label.clone();
+        }
+        self.open_player(MediaSource::Local(data_path), label);
+        if self.player.error.is_none() && self.player.media_open {
+            self.pending_seek = if resume_at > 0.5 { Some(resume_at) } else { None };
+            if was_fullscreen {
+                self.player.set_fullscreen(true, self.ctx.as_ref());
+            }
+        } else {
+            self.pending_seek = None;
+        }
+    }
+
     pub fn apply_player_actions(&mut self, actions: Vec<PlayerAction>) {
         for action in actions {
             self.apply_player_action(action);
@@ -2518,8 +2973,31 @@ impl App {
 
     fn apply_player_action(&mut self, action: PlayerAction) {
         match action {
-            PlayerAction::TogglePlay => self.player.toggle_play(),
-            PlayerAction::Stop => self.player.send(PlayerCommand::Stop),
+            PlayerAction::TogglePlay => {
+                if self.player.cache_wait {
+                    // 弱网缓存等待期间保持暂停（不恢复边下边播与 4 路整片预读抢带宽）；
+                    // 文案承诺「已暂停在线播放、完成后自动本地播放」，这里不能悄悄改成在线播放。
+                    let pct = cache_wait_percent(
+                        self.player.cache_wait_buffered,
+                        self.player.cache_wait_total,
+                    );
+                    self.toast(
+                        ToastKind::Info,
+                        format!(
+                            "正在后台整片缓存（{pct:.0}%），完成后自动从当前进度本地播放；点「停止」可取消"
+                        ),
+                    );
+                } else {
+                    self.player.toggle_play();
+                }
+            }
+            PlayerAction::Stop => {
+                let _ = self.player.send(PlayerCommand::Stop);
+                self.player.stop_clear();
+                self.close_stream_session();
+                self.remote_target = None;
+                self.remote_retried = false;
+            }
             PlayerAction::SeekRelative(delta) => self.player.seek_relative(delta),
             PlayerAction::SeekAbsolute(target) => self.player.seek_absolute(target),
             PlayerAction::Command(cmd) => self.player.send(cmd),
@@ -2725,6 +3203,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
     if !has_media {
         show_empty_state(&app.player, ui, &t, &mut actions);
+        if fullscreen {
+            // 停止后全屏空态没有顶栏/控制条：给一个可见的退出全屏入口（Esc / F 也可）。
+            egui::Area::new(egui::Id::unique("fs_empty_exit"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::LEFT_TOP, egui::vec2(12.0, 10.0))
+                .show(&ctx, |ui| {
+                    if widgets::secondary_button(ui, &t, "⛶ 退出全屏（Esc）").clicked() {
+                        actions.push(PlayerAction::ExitFullscreen);
+                    }
+                });
+        }
     } else if fullscreen {
         let screen = ctx.content_rect();
         let panel_w = side_panel_width(screen.width());
@@ -3480,16 +3969,7 @@ fn independent_header_ui(
         {
             actions.push(PlayerAction::ToggleMute);
         }
-        let mut volume = if player.muted { 0.0 } else { player.volume };
-        if ui
-            .add_sized(
-                [100.0, 18.0],
-                egui::Slider::new(&mut volume, 0.0..=100.0).show_value(false),
-            )
-            .changed()
-        {
-            actions.push(PlayerAction::SetVolume(volume));
-        }
+        volume_slider(ui, t, player, 104.0, actions);
         ui.separator();
         egui::ComboBox::from_id_salt("indep_speed")
             .width(70.0)
@@ -3765,8 +4245,11 @@ fn show_stage(
             render.paint_rect(ui, inner);
         }
         overlay::paint_overlay(ui, inner, player, t);
-    } else {
+    } else if player.media_open {
         overlay::paint_video(ui, rect, player, t);
+    } else {
+        // 已停止/关闭：清空视频区，绝不把 mpv 最后一帧残留在窗口里（task-29）。
+        ui.painter().rect_filled(rect, 0, Color32::from_rgb(6, 7, 10));
     }
     if response.clicked() {
         actions.push(PlayerAction::TogglePlay);
@@ -3785,6 +4268,80 @@ fn show_stage(
         ui.add_space(4.0);
         show_controls(player, ui, t, actions);
         show_status_line(player, ui, t, actions);
+    }
+}
+
+/// 音量条显示比例（0~1）：静音时恒为 0；音量夹紧到 0~100。
+pub fn volume_fraction(volume: f64, muted: bool) -> f32 {
+    if muted {
+        0.0
+    } else {
+        (volume as f32 / 100.0).clamp(0.0, 1.0)
+    }
+}
+
+/// 音量条指针 x → 音量百分比（0~100）：轨道左端=0、右端=100，越界夹紧（点击/拖动共用）。
+pub fn volume_from_pointer(x: f32, track_left: f32, track_width: f32) -> f64 {
+    if !(track_width > 0.0) {
+        return 0.0;
+    }
+    (((x - track_left) / track_width).clamp(0.0, 1.0) as f64) * 100.0
+}
+
+/// 自绘音量滑块（task-29）：主题把 egui 默认 slider 轨道色设成与卡片同色，导致轨道完全看不见。
+/// 这里显式画轨道（t.border）+ 已填充部分（t.accent）+ 圆形滑块（t.text），任何主题下都清晰可见，
+/// 支持点击与拖动。
+fn volume_slider(
+    ui: &mut Ui,
+    t: &Theme,
+    player: &PlayerUi,
+    width: f32,
+    actions: &mut Vec<PlayerAction>,
+) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click_and_drag());
+    let active = resp.hovered() || resp.dragged();
+    let pct = volume_fraction(player.volume, player.muted);
+    let painter = ui.painter();
+    let cy = rect.center().y;
+    let track = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 3.0, cy - 3.0),
+        egui::pos2(rect.right() - 3.0, cy + 3.0),
+    );
+    // 轨道用边框色（比卡片亮一档，任何主题都可见）；悬停/拖动时加一圈 accent 描边作为交互反馈。
+    painter.rect_filled(track, 3.0, t.border);
+    if active {
+        painter.rect_stroke(
+            track.expand(1.0),
+            4.0,
+            egui::Stroke::new(1.0, t.accent.gamma_multiply(0.85)),
+            egui::StrokeKind::Outside,
+        );
+    }
+    if pct > 0.0 {
+        let fill = egui::Rect::from_min_max(
+            track.min,
+            egui::pos2(track.left() + track.width() * pct, track.max.y),
+        );
+        painter.rect_filled(fill, 3.0, t.accent);
+    }
+    let kx = track.left() + track.width() * pct;
+    let knob_r = if active { 7.0 } else { 6.5 };
+    painter.circle_filled(egui::pos2(kx, cy), knob_r, t.text);
+    painter.circle_stroke(egui::pos2(kx, cy), knob_r, egui::Stroke::new(1.5, t.bg));
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!(
+            "音量 {:.0}%（点击或拖动调节；静音时拖动会自动取消静音）",
+            if player.muted { 0.0 } else { player.volume }
+        ));
+    if resp.clicked() || resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            actions.push(PlayerAction::SetVolume(volume_from_pointer(
+                pos.x,
+                track.left(),
+                track.width(),
+            )));
+        }
     }
 }
 
@@ -3872,16 +4429,7 @@ fn show_controls(player: &PlayerUi, ui: &mut Ui, t: &Theme, actions: &mut Vec<Pl
                 {
                     actions.push(PlayerAction::ToggleMute);
                 }
-                let mut volume = if player.muted { 0.0 } else { player.volume };
-                if ui
-                    .add_sized(
-                        Vec2::new(96.0, 18.0),
-                        egui::Slider::new(&mut volume, 0.0..=100.0).show_value(false),
-                    )
-                    .changed()
-                {
-                    actions.push(PlayerAction::SetVolume(volume));
-                }
+                volume_slider(ui, t, player, 100.0, actions);
                 ui.separator();
                 // 倍速
                 egui::ComboBox::from_id_salt("player_speed")
@@ -3951,6 +4499,7 @@ fn show_status_line(player: &PlayerUi, ui: &mut Ui, t: &Theme, actions: &mut Vec
     // 只有出现真正的告警/错误（HLS 带宽不足、链路熔断、播放错误）才显示必要提示与重试按钮。
     let has_alert = player.hls_bandwidth_hint
         || player.proxy_bandwidth_hint
+        || player.cache_wait
         || player.hls_timeout_hint
         || player.error.is_some()
         || player.fatal_hint.is_some()
@@ -3988,19 +4537,40 @@ fn show_status_line(player: &PlayerUi, ui: &mut Ui, t: &Theme, actions: &mut Vec
                  夸克 HLS 真机样例内容码率 14.07Mbps（docs/PLAYER_PERF.md §8.1）。\n\
                  恢复播放后提示自动消失；若持续出现请检查网络或换源。",
             );
-        } else if player.proxy_bandwidth_hint {
+        } else if player.proxy_bandwidth_hint || player.cache_wait {
             let txt = player
                 .proxy_bandwidth_text()
                 .unwrap_or_else(|| "⚠ 网盘带宽不足，正在缓冲…".into());
+            let hover = if player.cache_wait {
+                let eta = match player.cache_wait_eta_secs() {
+                    Some(s) => format!(
+                        "预计还需 {}（按进入缓存等待后的平均落盘速率估算，实际随链路波动；\n\
+                         4MiB 一块在 0.34Mbps 下约需 98s，因此 ETA 至少等 10s 且有新块落盘后才显示）\n",
+                        format_wait_duration(s)
+                    ),
+                    None => "预计还需：正在估算（至少等待 10s 且有新块落盘后才显示，避免把单块到达的瞬时尖峰算成网速）\n"
+                        .to_string(),
+                };
+                format!(
+                    "弱网码率差过大（实测带宽 < 视频码率 × {:.0}%）：在线边下边播已跟不上，\n\
+                     程序已暂停在线播放，由 wp-stream 后台把整片缓存到本地磁盘；完成后自动关闭代理会话，\n\
+                     并从当前播放位置切到本地缓存文件继续播放（显示名保留原名，标「本地缓存」）。\n\
+                     {eta}缓存期间可继续拖动进度选续播点；「播放/空格」不会恢复在线播放；\n\
+                     点「停止」可取消并释放流会话（已缓存块保留在磁盘，再打开同文件可复用）。\n\
+                     常见背景：百度网盘非会员账号/CDN 限速（实测约 0.34–1.31Mbps，与重新登录/完整会话无关）。",
+                    CACHE_WAIT_RATIO * 100.0
+                )
+            } else {
+                "代理流实测下载带宽明显低于视频内容码率（稳定播放约需 ≥1.15× 码率），所以会打开很慢、频繁缓冲。\n\
+                 常见原因：百度网盘非会员账号/CDN 限速（实测约 0.34–1.31Mbps；与是否重新登录/完整会话无关），\n\
+                 高码率视频无法实时边下边播（例：809MB/10 分钟 ≈ 10.8Mbps 码率 vs 实测 0.34–1.31Mbps）。\n\
+                 处理：① 若持续缓冲，程序会在实测带宽 < 码率 55% 且已出现带宽不足提示时，自动暂停在线播放并后台缓存整片，\n\
+                 完成后自动切本地从当前进度播放；② 也可点「停止」后用传输/下载保存到本地再播放；③ 换码率更低的文件或换源。\n\
+                 提示：这不是登录态问题，重新登录/换会员账号不保证解除非会员 CDN 限速（历史实测完整可写会话仍 0.34–1.31Mbps）。"
+                    .to_string()
+            };
             ui.label(RichText::new(txt).size(10.5).color(t.warning))
-                .on_hover_text(
-                    "代理流实测平均下载带宽明显低于视频内容码率（稳定播放约需 ≥1.15× 码率），\n\
-                     所以会打开很慢、频繁缓冲。常见原因：百度网盘非会员直链被 CDN 限速\n\
-                     （实测单连接仅 0.1–0.2MB/s，多连接约 0.2–0.3MB/s；大码率视频无法实时播放）。\n\
-                     建议：① 重新登录百度（完整会话）或使用会员账号；② 选择码率更低的文件；\n\
-                     ③ 暂停等待缓冲；④ 用传输/下载保存到本地后播放。\n\
-                     实测：本机百度 809MB/39s 视频码率约 166Mbps，远高于 0.2MB/s（≈1.6Mbps）带宽。",
-                );
+                .on_hover_text(hover);
         }
         ui.separator();
         let hwdec = player.snapshot.hwdec.clone().unwrap_or_else(|| {
@@ -4078,7 +4648,22 @@ fn show_status_line(player: &PlayerUi, ui: &mut Ui, t: &Theme, actions: &mut Vec
         }
         status_kv(ui, t, "硬解", &hwdec);
         status_kv(ui, t, "丢帧", &player.snapshot.dropped_frames.to_string());
-        status_kv(ui, t, "缓冲", &format!("{}%", player.buffering_pct));
+        if player.cache_wait {
+            // 缓存等待中：mpv 的「缓冲%」已不代表进度，显示整片缓存字节/百分比（与横幅一致）。
+            let pct = cache_wait_percent(player.cache_wait_buffered, player.cache_wait_total);
+            status_kv(
+                ui,
+                t,
+                "整片缓存",
+                &format!(
+                    "{} / {}（{pct:.0}%）",
+                    human_size(player.cache_wait_buffered),
+                    human_size(player.cache_wait_total)
+                ),
+            );
+        } else {
+            status_kv(ui, t, "缓冲", &format!("{}%", player.buffering_pct));
+        }
         let res = player
             .snapshot
             .video_size
@@ -4743,16 +5328,327 @@ mod tests {
             position_secs: 0.0,
             ..Default::default()
         };
-        // Mock 补足：120s 但时长 100s → 全部缓冲
-        assert_eq!(buffered_percent(&snap), 100);
+        // 仅 Mock 允许「假装已缓冲 120s」的回退：120s 但时长 100s → 全部缓冲
+        assert_eq!(buffered_percent(&snap, true), 100);
+        // 真实引擎：buffered 为空 → 0%（不再虚报 ~28%，避免与「整片缓存 0MB」自相矛盾）
+        assert_eq!(buffered_percent(&snap, false), 0);
         snap.buffered = vec![wp_media::BufferedRange {
             start_secs: 0.0,
             end_secs: 50.0,
         }];
         snap.position_secs = 25.0;
         // 25~50 已缓冲 = 25/100
-        assert_eq!(buffered_percent(&snap), 25);
+        assert_eq!(buffered_percent(&snap, true), 25);
+        assert_eq!(buffered_percent(&snap, false), 25);
         snap.duration_secs = None;
-        assert_eq!(buffered_percent(&snap), 0);
+        assert_eq!(buffered_percent(&snap, true), 0);
+        assert_eq!(buffered_percent(&snap, false), 0);
+    }
+
+    #[test]
+    fn cache_wait_due_thresholds() {
+        // 场景：809,286,568 B / 628 s ≈ 10.31 Mbps 码率（10 分钟 772MB 视频）
+        let content: f64 = 809_286_568.0 * 8.0 / 628.0;
+        assert!((content / 1e6 - 10.31).abs() < 0.05);
+        assert!(cache_wait_due(content, 0.34e6, true, true)); // 百度非会员 0.34Mbps
+        assert!(cache_wait_due(content, 1.31e6, true, true)); // 非会员 1.31Mbps
+        assert!(cache_wait_due(content, 0.0, true, true)); // 曾有下载、最近窗口已停住（0）也是严重弱网
+        assert!(cache_wait_due(content, content * CACHE_WAIT_RATIO - 1.0, true, true));
+        assert!(!cache_wait_due(content, content * CACHE_WAIT_RATIO, true, true)); // 等于 55% 不触发（严格 <）
+        assert!(!cache_wait_due(content, 6.0e6, true, true)); // 6Mbps ≈ 58% 码率：不强制缓存
+        assert!(!cache_wait_due(content, 0.34e6, false, true)); // 还没有任何下载证据：不触发
+        assert!(!cache_wait_due(content, 0.34e6, true, false)); // 未出现带宽不足提示（尚未连续缓冲 8s）：不触发
+        assert!(!cache_wait_due(0.0, 0.34e6, true, true)); // 码率未知
+        assert!(!cache_wait_due(content, f64::NAN, true, true)); // 非法实测值
+    }
+
+    #[test]
+    fn recent_window_rate_recovers_after_initial_burst_with_chunk_staircase() {
+        // 真实计数节奏：wp-stream 的 downloaded 只在整块 4MiB 落盘后增加（0.34–0.5Mbps 下约 67–98s 一块）。
+        // 场景：会话累计平均仍有 50Mbps（开头券/突发），但实测已掉到 ~0.5Mbps：必须能识别并触发 cache_wait，
+        // 且不能把「块完成瞬间」当成 4–16Mbps 的真实网速（所以窗口取 120s 且与累计平均取较小值）。
+        const CHUNK: u64 = 4 * 1024 * 1024;
+        let content: f64 = 809_286_568.0 * 8.0 / 628.0;
+        let mut ui = fresh_ui();
+        ui.proxy_diag = Some(ProxyDiag {
+            bitrate_bps: 50_000_000.0,
+            ..Default::default()
+        });
+        let t0 = Instant::now();
+        let mut rate = 0.0;
+        // 0..=66s 还没完成任何块；67s 第一块落盘；134s 第二块落盘（≈0.5Mbps 均速）
+        for s in 0..=134u64 {
+            let downloaded = if s < 67 {
+                0
+            } else if s < 134 {
+                CHUNK
+            } else {
+                CHUNK * 2
+            };
+            rate = ui.update_recent_rate_sample(t0 + Duration::from_secs(s), downloaded);
+        }
+        // 134s 时：窗口内（14..134s）新增 2 块 = 8MiB / 120s ≈ 0.56Mbps（而不是 16Mbps 尖峰）
+        assert!(ui.cache_recent_bps.is_some());
+        let recent = ui.cache_recent_bps.unwrap();
+        assert!(recent > 500_000.0 && recent < 620_000.0, "recent={recent}");
+        assert!(rate <= 620_000.0, "effective={rate}");
+        // 累计平均 50Mbps 不会误判为「带宽足够」；有效速率触发 cache_wait
+        assert!(!cache_wait_due(content, 50_000_000.0, true, true));
+        assert!(cache_wait_due(content, rate, true, true));
+        // 带宽提示同样使用有效速率（<码率，low_rate=true）
+        ui.network = Some(PlayerNetwork {
+            mode: "代理流".into(),
+            size: 809_286_568,
+        });
+        ui.duration = 628.0;
+        ui.buffering_event_since = Some(t0 - Duration::from_secs(9));
+        ui.update_hls_bandwidth_hint();
+        assert!(ui.proxy_bandwidth_hint);
+        assert!(ui.proxy_measured_bps < 620_000.0, "measured={}", ui.proxy_measured_bps);
+        // 对照：8s 短窗会把「块完成瞬间」看成 >4Mbps 尖峰（ETA 会乐观十几倍）→ 所以不用短窗
+        let short_now = t0 + Duration::from_secs(68);
+        let mut short = VecDeque::new();
+        short.push_back((short_now - Duration::from_secs(8), 0u64));
+        short.push_back((short_now, CHUNK));
+        let spike = recent_download_bps(&short, short_now, Duration::from_secs(8), Duration::from_secs(2)).unwrap();
+        assert!(spike > 4_000_000.0, "8s 短窗会看到尖峰：{spike}");
+        // 样本不足 10s 时回退累计平均（旧行为）
+        let mut ui2 = fresh_ui();
+        ui2.proxy_diag = Some(ProxyDiag {
+            bitrate_bps: 1_500_000.0,
+            ..Default::default()
+        });
+        let now = Instant::now();
+        assert_eq!(ui2.update_recent_rate_sample(now, 1000), 1_500_000.0);
+        assert_eq!(ui2.update_recent_rate_sample(now + Duration::from_millis(500), 5000), 1_500_000.0);
+        assert!(ui2.cache_recent_bps.is_none());
+        // effective_rate_bps：取较小值
+        assert_eq!(effective_rate_bps(50_000_000.0, Some(500_000.0)), 500_000.0);
+        assert_eq!(effective_rate_bps(300_000.0, Some(4_000_000.0)), 300_000.0);
+        assert_eq!(effective_rate_bps(1_000_000.0, None), 1_000_000.0);
+    }
+
+    #[test]
+    fn recent_download_bps_window_and_stall() {
+        let now = Instant::now();
+        let mut q: VecDeque<(Instant, u64)> = VecDeque::new();
+        // 样本跨度不足 2s → None（回退累计平均）
+        q.push_back((now - Duration::from_secs(1), 0));
+        q.push_back((now, 100_000));
+        assert_eq!(
+            recent_download_bps(&q, now, Duration::from_secs(8), Duration::from_secs(2)),
+            None
+        );
+        // 20s 前的旧样本应被忽略（只取窗口内样本）；6s 内下载 0 字节 → 0（卡死也是弱网证据）
+        let mut q2: VecDeque<(Instant, u64)> = VecDeque::new();
+        q2.push_back((now - Duration::from_secs(20), 0));
+        q2.push_back((now - Duration::from_secs(6), 0));
+        q2.push_back((now, 0));
+        let stall = recent_download_bps(&q2, now, Duration::from_secs(8), Duration::from_secs(2)).unwrap();
+        assert_eq!(stall, 0.0);
+        // 6s 内下载 255_000 B → 340kbps
+        q2.push_back((now + Duration::from_millis(10), 255_000));
+        let rate = recent_download_bps(&q2, now, Duration::from_secs(8), Duration::from_secs(2)).unwrap();
+        assert!((rate - 340_000.0).abs() < 1_000.0, "{rate}"); // 6.01s 跨度 ≈ 339.4kbps
+        // 空队列
+        let empty: VecDeque<(Instant, u64)> = VecDeque::new();
+        assert_eq!(recent_download_bps(&empty, now, Duration::from_secs(8), Duration::from_secs(2)), None);
+    }
+
+    #[test]
+    fn cache_wait_progress_eta_and_text() {
+        assert_eq!(cache_wait_buffered_bytes(809_286_568, 4_194_304, 0), 0);
+        assert_eq!(cache_wait_buffered_bytes(809_286_568, 4_194_304, 10), 41_943_040);
+        assert_eq!(cache_wait_buffered_bytes(809_286_568, 4_194_304, 193), 809_286_568);
+        assert_eq!(cache_wait_buffered_bytes(0, 4_194_304, 10), 0);
+        assert_eq!(cache_wait_percent(0, 0), 0.0);
+        assert!((cache_wait_percent(404_643_284, 809_286_568) - 50.0).abs() < 1e-6);
+
+        let mut ui = fresh_ui();
+        ui.network = Some(PlayerNetwork {
+            mode: "代理流".into(),
+            size: 809_286_568,
+        });
+        ui.duration = 628.0;
+        ui.cache_wait = true;
+        ui.cache_wait_total = 809_286_568;
+        // 等待期已持续 1000s、新增落盘 42.5MB → 平均 340kbps（块粒度：4MiB/块，不依赖瞬时窗口）
+        ui.cache_wait_buffered = 42_500_000;
+        ui.cache_wait_start_bytes = 0;
+        ui.cache_wait_started_at = Some(Instant::now() - Duration::from_secs(1000));
+        ui.proxy_measured_bps = 340_000.0;
+        let eta = ui.cache_wait_eta_secs().unwrap();
+        let expect = (809_286_568.0 - 42_500_000.0) * 8.0 / (42_500_000.0 * 8.0 / 1000.0);
+        assert!((eta - expect).abs() < 5.0, "eta={eta} expect={expect}");
+        let text = ui.proxy_bandwidth_text().unwrap();
+        assert!(text.contains("后台整片缓存"), "{text}");
+        assert!(text.contains("预计还需"), "{text}");
+        assert!(text.contains("10.3 Mbps"), "{text}");
+        assert!(text.contains("0.3 Mbps"), "{text}");
+        assert!(text.contains("点「停止」可取消"), "{text}");
+        assert!(!text.contains("重新登录"), "{text}");
+        // 刚进入等待（<10s）：不给 ETA，但文案仍可用
+        ui.cache_wait_started_at = Some(Instant::now());
+        assert!(ui.cache_wait_eta_secs().is_none());
+        let text = ui.proxy_bandwidth_text().unwrap();
+        assert!(text.contains("后台整片缓存"), "{text}");
+        assert!(!text.contains("预计还需"), "{text}");
+        // 已等待 ≥10s 但还没有新块落盘：仍不给 ETA（不能把 0 增量当 0 速率/无穷大）
+        ui.cache_wait_started_at = Some(Instant::now() - Duration::from_secs(30));
+        ui.cache_wait_start_bytes = ui.cache_wait_buffered;
+        assert!(ui.cache_wait_eta_secs().is_none());
+        assert!(!ui.proxy_bandwidth_text().unwrap().contains("预计还需"));
+        // 有新块落盘后 ETA 恢复
+        ui.cache_wait_start_bytes = 0;
+        assert!(ui.cache_wait_eta_secs().is_some());
+        // 缓存已满 → ETA 0
+        ui.cache_wait_buffered = ui.cache_wait_total;
+        assert_eq!(ui.cache_wait_eta_secs(), Some(0.0));
+        // 非 cache_wait 的带宽不足文案：仍是「正在缓冲」，且不再误导「重新登录/会员」
+        ui.cache_wait = false;
+        ui.proxy_diag = Some(ProxyDiag {
+            bitrate_bps: 1_000_000.0,
+            ..Default::default()
+        });
+        let text = ui.proxy_bandwidth_text().unwrap();
+        assert!(text.contains("正在缓冲"), "{text}");
+        assert!(!text.contains("重新登录"), "{text}");
+    }
+
+    #[test]
+    fn format_wait_duration_is_readable() {
+        assert_eq!(format_wait_duration(0.0), "0 秒");
+        assert_eq!(format_wait_duration(45.0), "45 秒");
+        assert_eq!(format_wait_duration(90.0), "1 分 30 秒");
+        assert_eq!(format_wait_duration(3600.0), "1 小时");
+        assert_eq!(format_wait_duration(5400.0), "1 小时 30 分");
+        assert_eq!(format_wait_duration(12282.0), "3 小时 24 分");
+        assert_eq!(format_wait_duration(f64::NAN), "0 秒");
+    }
+
+    #[test]
+    fn volume_helpers_and_mute_interaction() {
+        // 指针映射：左端 0 / 中点 50 / 右端 100 / 越界夹紧
+        assert_eq!(volume_from_pointer(462.0, 462.0, 94.0), 0.0);
+        assert!((volume_from_pointer(509.0, 462.0, 94.0) - 50.0).abs() < 1e-6);
+        assert_eq!(volume_from_pointer(556.0, 462.0, 94.0), 100.0);
+        assert_eq!(volume_from_pointer(0.0, 462.0, 94.0), 0.0);
+        assert_eq!(volume_from_pointer(9999.0, 462.0, 94.0), 100.0);
+        assert_eq!(volume_from_pointer(500.0, 462.0, 0.0), 0.0);
+        assert_eq!(volume_fraction(100.0, false), 1.0);
+        assert_eq!(volume_fraction(0.0, false), 0.0);
+        assert_eq!(volume_fraction(80.0, true), 0.0); // 静音时滑块在 0
+        assert_eq!(volume_fraction(250.0, false), 1.0);
+        assert_eq!(volume_fraction(-5.0, false), 0.0);
+
+        let mut ui = fresh_ui();
+        assert_eq!(ui.volume, 100.0);
+        assert!(!ui.muted);
+        ui.set_volume(-10.0);
+        assert_eq!(ui.volume, 0.0);
+        ui.set_volume(250.0);
+        assert_eq!(ui.volume, 100.0);
+        // 滑块最左端 ~1% 吸附到 0（否则点在轨道左缘只到 0.56%，听不见又没静音）
+        ui.set_volume(0.565);
+        assert_eq!(ui.volume, 0.0);
+        ui.set_volume(1.2);
+        assert!((ui.volume - 1.2).abs() < 1e-9);
+        // 静音状态下点击/拖动音量条：以用户设置的音量为准并自动取消静音（修复「拖了没反应」）
+        ui.toggle_mute();
+        assert!(ui.muted);
+        ui.set_volume(0.0);
+        assert!(ui.muted, "拖到 0 不应自动取消静音");
+        ui.set_volume(60.0);
+        assert!(!ui.muted, "静音时调到 >0 应自动取消静音");
+        assert_eq!(ui.volume, 60.0);
+        // 音量 0 时点「取消静音」→ 恢复可听默认音量 50%
+        ui.set_volume(0.0);
+        assert!(!ui.muted);
+        ui.toggle_mute();
+        assert!(ui.muted);
+        ui.toggle_mute();
+        assert!(!ui.muted);
+        assert_eq!(ui.volume, 50.0);
+    }
+
+    #[test]
+    fn stop_clear_frees_media_but_keeps_volume_speed() {
+        let mut ui = fresh_ui();
+        ui.mock_fallback_allowed = true;
+        ui.open_source(
+            MediaSource::Local(PathBuf::from("/tmp/demo.mp4")),
+            "demo.mp4".into(),
+        );
+        ui.volume = 37.0;
+        ui.muted = true;
+        ui.speed = 1.5;
+        ui.cache_wait = true;
+        ui.cache_wait_total = 1000;
+        ui.cache_wait_buffered = 500;
+        ui.proxy_measured_bps = 340_000.0;
+        ui.update_recent_rate_sample(Instant::now(), 1234);
+        ui.stop_clear();
+        assert!(!ui.has_media());
+        assert!(ui.source.is_none());
+        assert!(ui.source_label.is_empty());
+        assert_eq!(ui.position, 0.0);
+        assert_eq!(ui.duration, 0.0);
+        assert!(!ui.playing);
+        assert!(ui.network.is_none());
+        assert!(ui.proxy_diag.is_none());
+        assert!(!ui.cache_wait);
+        assert_eq!(ui.cache_wait_buffered, 0);
+        assert_eq!(ui.cache_wait_total, 0);
+        assert!(ui.cache_rate_samples.is_empty());
+        assert!(ui.cache_recent_bps.is_none());
+        assert_eq!(ui.proxy_measured_bps, 0.0);
+        // 偏好保留
+        assert_eq!(ui.volume, 37.0);
+        assert!(ui.muted);
+        assert_eq!(ui.speed, 1.5);
+        // 停止后可再次打开
+        ui.open_source(
+            MediaSource::Local(PathBuf::from("/tmp/demo.mp4")),
+            "demo.mp4".into(),
+        );
+        assert!(ui.has_media());
+        assert_eq!(ui.source_label, "demo.mp4");
+    }
+
+    #[test]
+    fn escape_exits_fullscreen_even_without_media_after_stop() {
+        let ctx = egui::Context::default();
+        let ui = fresh_ui();
+        assert!(!ui.has_media());
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ctx.begin_pass(input);
+        let actions = ui.handle_keys_with(&ctx, true);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert!(
+            matches!(actions.as_slice(), [PlayerAction::ExitFullscreen]),
+            "全屏停止后 Esc 应能退出全屏：{actions:?}"
+        );
+        // 非全屏空态：Esc 不产生动作
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ctx.begin_pass(input);
+        let actions = ui.handle_keys_with(&ctx, false);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert!(actions.is_empty(), "{actions:?}");
     }
 }

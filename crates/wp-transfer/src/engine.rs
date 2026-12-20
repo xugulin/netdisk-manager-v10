@@ -12,8 +12,8 @@ use tokio::runtime::Handle;
 use wp_core::config::{DownloadConfig, TransferConfig};
 use wp_core::guard::GuardDecision;
 use wp_core::model::{
-    DownloadOptions, DriveKind, ProgressFn, TaskKind, TaskState, TransferStats, TransferTask,
-    UploadOptions,
+    DownloadOptions, DriveKind, ProgressFn, RemoteEntry, TaskKind, TaskState, TransferStats,
+    TransferTask, UploadOptions,
 };
 use wp_core::Error;
 use wp_drive::Drive;
@@ -1398,8 +1398,8 @@ async fn run_task(inner: Arc<Inner>, id: String, generation: u64) {
         }
 
         // 1) 取总大小（下载/跨盘需要 stat）——不占并发许可。
-        let total = match prepare_total(&inner, &ctx, generation).await {
-            Ok(total) => total,
+        let (total, prepared_entry) = match prepare_total(&inner, &ctx, generation).await {
+            Ok(pair) => pair,
             Err(ExecError::Auth(e)) => {
                 inner.finish(
                     &id,
@@ -1473,7 +1473,15 @@ async fn run_task(inner: Arc<Inner>, id: String, generation: u64) {
         );
 
         // 3) 执行一次（含跨盘两段）。
-        let result = execute_once(&inner, &ctx, generation, total, rename_to.as_deref()).await;
+        let result = execute_once(
+            &inner,
+            &ctx,
+            generation,
+            total,
+            prepared_entry.as_ref(),
+            rename_to.as_deref(),
+        )
+        .await;
 
         // 执行期间可能被暂停/取消，或换代（resume/retry 重新调度）。
         if !inner.is_current(&id, generation) {
@@ -1720,7 +1728,7 @@ async fn prepare_total(
     inner: &Arc<Inner>,
     ctx: &RunCtx,
     generation: u64,
-) -> std::result::Result<u64, ExecError> {
+) -> std::result::Result<(u64, Option<RemoteEntry>), ExecError> {
     match ctx.kind {
         TaskKind::Upload => {
             let meta =
@@ -1732,7 +1740,7 @@ async fn prepare_total(
             }
             let total = meta.len();
             inner.set_total_and_name(&ctx.id, generation, total, &ctx.file_name);
-            Ok(total)
+            Ok((total, None))
         }
         TaskKind::Download | TaskKind::CrossCopy => {
             let drive = ctx
@@ -1749,7 +1757,7 @@ async fn prepare_total(
                 )));
             }
             inner.set_total_and_name(&ctx.id, generation, entry.size, &entry.name);
-            Ok(entry.size)
+            Ok((entry.size, Some(entry)))
         }
     }
 }
@@ -1759,12 +1767,15 @@ async fn execute_once(
     ctx: &RunCtx,
     generation: u64,
     total: u64,
+    prepared_entry: Option<&RemoteEntry>,
     rename_to: Option<&str>,
 ) -> std::result::Result<ExecOutcome, ExecError> {
     match ctx.kind {
         TaskKind::Upload => upload_once(inner, ctx, generation, total, rename_to).await,
-        TaskKind::Download => download_once(inner, ctx, generation, total).await,
-        TaskKind::CrossCopy => cross_copy_once(inner, ctx, generation, total, rename_to).await,
+        TaskKind::Download => download_once(inner, ctx, generation, total, prepared_entry).await,
+        TaskKind::CrossCopy => {
+            cross_copy_once(inner, ctx, generation, total, prepared_entry, rename_to).await
+        }
     }
 }
 
@@ -1820,15 +1831,20 @@ async fn download_once(
     ctx: &RunCtx,
     generation: u64,
     total: u64,
+    prepared_entry: Option<&RemoteEntry>,
 ) -> std::result::Result<ExecOutcome, ExecError> {
     let drive = ctx
         .src
         .as_ref()
         .ok_or_else(|| ExecError::Failed(Error::other("缺少源网盘实例")))?;
-    let entry = drive
-        .stat(&ctx.src_path)
-        .await
-        .map_err(ExecError::from_error)?;
+    // task-30：复用 prepare_total 的 stat 结果，避免每文件 3 次 filemetas/路径解析。
+    let entry = match prepared_entry {
+        Some(e) => e.clone(),
+        None => drive
+            .stat(&ctx.src_path)
+            .await
+            .map_err(ExecError::from_error)?,
+    };
     if entry.is_dir {
         return Err(ExecError::Failed(Error::unsupported(
             "目录下载已迁移到传输计划层：请先用 wp_transfer::plan::plan_download 展开为文件任务",
@@ -1853,7 +1869,7 @@ async fn download_once(
     if ctx.download.aria2
         && !matches!(ctx.src_kind, DriveKind::Local | DriveKind::Fake)
     {
-        match try_aria2_download(inner, ctx, generation, total).await {
+        match try_aria2_download(inner, ctx, generation, total, ProgressMode::Direct).await {
             Ok(Some(done)) => {
                 record_content_first(inner, ctx, generation, &ctx.local).await?;
                 return Ok(ExecOutcome {
@@ -1948,6 +1964,7 @@ async fn try_aria2_download(
     ctx: &RunCtx,
     generation: u64,
     total: u64,
+    mode: ProgressMode,
 ) -> std::result::Result<Option<u64>, ExecError> {
     let Some(drive) = ctx.src.as_ref() else {
         return Ok(None);
@@ -1985,7 +2002,7 @@ async fn try_aria2_download(
         &ctx.id,
         generation,
         &ctx.control,
-        ProgressMode::Direct,
+        mode,
     );
     match crate::aria2::run_aria2_download(
         &aria2c,
@@ -2014,6 +2031,7 @@ async fn cross_copy_once(
     ctx: &RunCtx,
     generation: u64,
     total: u64,
+    prepared_entry: Option<&RemoteEntry>,
     rename_to: Option<&str>,
 ) -> std::result::Result<ExecOutcome, ExecError> {
     let src = ctx
@@ -2027,10 +2045,14 @@ async fn cross_copy_once(
     tokio::fs::create_dir_all(&ctx.cache_dir)
         .await
         .map_err(|e| ExecError::Failed(Error::Io(e)))?;
-    let entry = src
-        .stat(&ctx.src_path)
-        .await
-        .map_err(ExecError::from_error)?;
+    // task-30：复用 prepare_total 的 stat 结果（光鸭/百度少一次路径解析请求）。
+    let entry = match prepared_entry {
+        Some(e) => e.clone(),
+        None => src
+            .stat(&ctx.src_path)
+            .await
+            .map_err(ExecError::from_error)?,
+    };
     if entry.is_dir {
         return Err(ExecError::Failed(Error::unsupported(
             "目录跨盘已迁移到传输计划层：请先用 wp_transfer::plan::plan_cross_copy 展开为文件任务",
@@ -2045,26 +2067,53 @@ async fn cross_copy_once(
         && std::fs::metadata(&ctx.local)
             .map(|m| m.is_file() && m.len() == total)
             .unwrap_or(false);
+    let mut have_local = already;
     if already {
         inner.set_half_progress(&ctx.id, generation, total);
     } else {
-        let opts = DownloadOptions {
-            save_as: Some(ctx.local.clone()),
-            segments: ctx.download.segments,
-            segment_threshold: ctx.download.segment_threshold,
-            resume: ctx.download.resume,
-            limit_bps: ctx.transfer.max_speed_bps,
-        };
-        let progress = make_progress(
-            inner,
-            &ctx.id,
-            generation,
-            &ctx.control,
-            ProgressMode::CrossDownload { total },
-        );
-        src.download(&ctx.src_path, &ctx.local, &opts, progress)
+        // task-30：跨盘源下载也优先走 aria2（带 Cookie/UA/Referer、断点与重试），
+        // 失败/不可用自动回退内置多段下载器（多段失败现在会保留 .part.N 续传）。
+        if ctx.download.aria2 && !matches!(ctx.src_kind, DriveKind::Local | DriveKind::Fake) {
+            match try_aria2_download(
+                inner,
+                ctx,
+                generation,
+                total,
+                ProgressMode::CrossDownload { total },
+            )
             .await
-            .map_err(ExecError::from_error)?;
+            {
+                Ok(Some(done)) => {
+                    have_local = true;
+                    inner.set_half_progress(&ctx.id, generation, total.max(done));
+                }
+                Ok(None) => {}
+                Err(ExecError::Canceled) => return Err(ExecError::Canceled),
+                Err(ExecError::Auth(e)) => return Err(ExecError::Auth(e)),
+                Err(ExecError::Failed(e)) => {
+                    wp_core::log_warn!("传输", "跨盘源 aria2 加速失败，回退内置下载器：{}", e);
+                }
+            }
+        }
+        if !have_local {
+            let opts = DownloadOptions {
+                save_as: Some(ctx.local.clone()),
+                segments: ctx.download.segments,
+                segment_threshold: ctx.download.segment_threshold,
+                resume: ctx.download.resume,
+                limit_bps: ctx.transfer.max_speed_bps,
+            };
+            let progress = make_progress(
+                inner,
+                &ctx.id,
+                generation,
+                &ctx.control,
+                ProgressMode::CrossDownload { total },
+            );
+            src.download(&ctx.src_path, &ctx.local, &opts, progress)
+                .await
+                .map_err(ExecError::from_error)?;
+        }
     }
     if ctx.control.is_stopped() {
         return Err(ExecError::Canceled);

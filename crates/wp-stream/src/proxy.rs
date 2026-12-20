@@ -4,6 +4,8 @@
 //! * 收到 `Range` 请求 → 查磁盘分块缓存 → 命中直接本地返回；
 //! * 未命中 → 按块向 `DirectLink` 拉取（头注入），边缓存边回给播放器；
 //! * 后台预读：从播放位置起预取 `readahead_bytes` 窗口（多连接，默认 2）；
+//!   `prefetch_all=true`（默认）时不再受窗口上限约束，循环覆盖全文件缺失块直到缓存完整
+//!   （先当前位置及之后，再回头补 seek 前缺失块；失败/被 seek 取消的块退避重试）；
 //! * 上游 401/403/410、超时/网络错误、或 `expire_at` 将到 → 重新 `direct_link`，
 //!   从**当前块起始偏移**续传（每块最多换链 `max_link_restarts` 次，默认 3）。
 //!
@@ -16,7 +18,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -37,6 +39,18 @@ const MAX_HEADER_BYTES: usize = 32 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// 预读调度 tick。
 const PREFETCH_TICK: Duration = Duration::from_millis(100);
+/// prefetch_all 模式下预读块失败后的重试退避基数（连续失败指数增长）。
+const PREFETCH_RETRY_BASE_MS: u64 = 200;
+/// prefetch_all 模式下预读失败重试退避上限。
+const PREFETCH_RETRY_MAX_MS: u64 = 3_000;
+/// 播放器优先块最多让后台预读让路多久（毫秒）。
+///
+/// 优先块在请求结束（含出错/客户端断开）时会由 [`PriorityGuard`] 清除，所以正常情况下不会
+/// 永久跳过；这个上限只是极端兜底（客户端一直不读导致请求 handler 永久阻塞）。
+/// 取值需覆盖慢链路 bootstrap（默认 1MB，0.05–0.5Mbps 下约 20–160s 量级），避免预读在
+/// bootstrap 尚未结束时又去整块下载同一块（重复下载 1MB + 与首字节抢带宽）。
+/// 播放器自己 `ensure_chunk` 期间块是 `Loading`，预读本来也不会重复下载。
+const PRIORITY_HOLD_MS: u64 = 180_000;
 /// 链接到期前提前换链的窗口（Lead 要求 30–60s，取 45s）。
 const LINK_EXPIRE_MARGIN_SECS: i64 = 45;
 /// keep-alive 单连接最多复用请求数。
@@ -61,6 +75,8 @@ struct EffectiveConfig {
     adaptive_weak_mbps: f64,
     /// 弱网时预读窗口上限
     weak_readahead_bytes: u64,
+    /// 持续缓存至全文件完成（task-29）
+    prefetch_all: bool,
     /// 权限类 4xx 连续失败熔断阈值（0 = 关闭，task-21）
     failure_breaker_threshold: usize,
     /// Per-chunk Range split count (Xunlei CDN throttles each connection).
@@ -85,6 +101,7 @@ impl EffectiveConfig {
             seek_pause_ms: config.seek_pause_ms.max(50),
             adaptive_weak_mbps: config.adaptive_weak_mbps.max(0.0),
             weak_readahead_bytes: config.weak_readahead_bytes,
+            prefetch_all: config.prefetch_all,
             failure_breaker_threshold: config.failure_breaker_threshold,
             range_split: 1,
         }
@@ -230,6 +247,10 @@ impl ProxyInner {
             seek_gen: AtomicU64::new(0),
             prefetch_pause_until_ms: AtomicU64::new(0),
             priority_chunk: AtomicU64::new(u64::MAX),
+            priority_since_ms: AtomicU64::new(0),
+            prefetch_failures: AtomicU64::new(0),
+            prefetch_backoff_until_ms: AtomicU64::new(0),
+            prefetch_task: Mutex::new(None),
             weak: AtomicBool::new(false),
             effective_readahead: AtomicU64::new(sess_cfg.readahead_bytes),
             bootstrap_mbps: AtomicU64::new(0f64.to_bits()),
@@ -284,12 +305,43 @@ impl ProxyInner {
     }
 
     pub(crate) fn close(&self, token: &str) {
-        if let Ok(mut sessions) = self.sessions.lock() {
-            if let Some(session) = sessions.remove(token) {
-                session.closed.store(true, Ordering::Relaxed);
-                wp_core::log_debug!("wp-stream", "关闭流会话：{}（{}）", token, session.display);
+        let removed = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|mut sessions| sessions.remove(token));
+        if let Some(session) = removed {
+            session.closed.store(true, Ordering::Relaxed);
+            // 代次 +1：让已 spawn 但还没开始下载的预读任务按「已取消」退出（不再写缓存）。
+            session.seek_gen.fetch_add(1, Ordering::Relaxed);
+            session.stop_prefetch();
+            if session.cache.is_complete() {
+                // task-29：整文件缓存完成后 close（GUI 随即切本地播放 `.data`）：
+                // 自动固定「最近完成」的缓存，保护它不被下一次 open 的 LRU 清理删掉/留孤儿。
+                self.cache.pin_latest_completed(session.cache.data_path());
+                wp_core::log_info!(
+                    "wp-stream",
+                    "整文件缓存已完成并固定为最近完成缓存：{}",
+                    session.cache.data_path().display()
+                );
             }
+            wp_core::log_debug!("wp-stream", "关闭流会话：{}（{}）", token, session.display);
         }
+    }
+
+    /// 固定某个缓存数据文件（正在本地播放的 `.data`），使其不被 LRU 清理。
+    pub(crate) fn pin_cache(&self, data_path: &std::path::Path) -> bool {
+        self.cache.pin_path(data_path)
+    }
+
+    /// 解除固定（停止本地播放/切换文件时调用）；超限时会立即做一次 LRU 清理。
+    pub(crate) fn unpin_cache(&self, data_path: &std::path::Path) -> bool {
+        self.cache.unpin_path(data_path)
+    }
+
+    /// 该缓存数据文件当前是否受保护（显式 pin 或最近完成自动 pin）。
+    pub(crate) fn is_cache_pinned(&self, data_path: &std::path::Path) -> bool {
+        self.cache.is_pinned(data_path)
     }
 
     /// 同步关闭全部会话（Drop 里也能调用）。
@@ -297,6 +349,8 @@ impl ProxyInner {
         if let Ok(mut sessions) = self.sessions.lock() {
             for (_, session) in sessions.drain() {
                 session.closed.store(true, Ordering::Relaxed);
+                session.seek_gen.fetch_add(1, Ordering::Relaxed);
+                session.stop_prefetch();
             }
         }
         self.shutdown.store(true, Ordering::Relaxed);
@@ -622,6 +676,15 @@ pub(crate) struct Session {
     prefetch_pause_until_ms: AtomicU64,
     /// 播放器当前正在等待的块（u64::MAX = 无）。
     priority_chunk: AtomicU64,
+    /// 播放器优先块被设置的时间（相对 started 的毫秒；让路超时判定用）。
+    priority_since_ms: AtomicU64,
+    /// prefetch_all 模式下连续预读失败次数（任一预读成功清零；退避用）。
+    prefetch_failures: AtomicU64,
+    /// prefetch_all 模式下退避截止时间（相对 started 的毫秒；0 = 无退避）。
+    prefetch_backoff_until_ms: AtomicU64,
+    /// 后台预读循环任务句柄：关闭会话时 abort，使预读立即停止并释放 Session 引用
+    /// （否则循环可能还在 PREFETCH_TICK sleep 里多活 ≤100ms，拖住缓存 Arc 让 LRU 误判为使用中）。
+    prefetch_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// 是否观测到弱网（首字节引导带宽低于阈值）。
     weak: AtomicBool,
     /// 本会话实际预读窗口（弱网会降级为 weak_readahead_bytes）。
@@ -667,6 +730,25 @@ impl std::fmt::Display for FetchFailure {
             FetchFailure::Other(s) => write!(f, "{s}"),
             FetchFailure::Canceled(s) => write!(f, "{s}"),
         }
+    }
+}
+
+/// 请求级优先块守卫：请求结束（含错误返回 / 客户端断开）时清除自己设置的优先块。
+///
+/// 用 compare_exchange 只清「仍是自己设置的块」，不会误清并发新请求设置的优先块。
+struct PriorityGuard<'a> {
+    session: &'a Session,
+    idx: u64,
+}
+
+impl Drop for PriorityGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.session.priority_chunk.compare_exchange(
+            self.idx,
+            u64::MAX,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -765,10 +847,14 @@ impl Session {
         };
         let len = if self.total == 0 { 0 } else { end - start + 1 };
 
-        // 2) 记录播放位置 + seek 让路（暂停后台预读）
-        if !head_only && self.total > 0 {
-            self.note_request(start);
-        }
+        // 2) 记录播放位置 + seek 让路（暂停后台预读）。
+        //    守卫在整个 serve 期间存活：无论正常结束、上游出错还是客户端断开，
+        //    都会释放本请求设置的优先块（否则 bootstrap 直发等路径会把优先块永久留在跳过集）。
+        let _priority_guard = if !head_only && self.total > 0 {
+            Some(self.note_request(start))
+        } else {
+            None
+        };
 
         // 3) 旧语义（自适应关闭）：先确保首块就绪，上游错误能干净回 502。
         if !head_only && self.total > 0 && !self.cfg.adaptive_chunk {
@@ -843,10 +929,13 @@ impl Session {
     }
 
     /// 记录一次客户端读取：更新播放位置；明显跳转时暂停后台预读、把目标块设为优先。
-    fn note_request(&self, start: u64) {
+    /// 返回的守卫在本请求结束时清除优先块（只清自己设置的那个，避免覆盖并发请求）。
+    fn note_request(&self, start: u64) -> PriorityGuard<'_> {
         let chunk_bytes = self.cache.chunk_bytes().max(1);
         let prev = self.position.swap(start, Ordering::Relaxed);
         let idx = start / chunk_bytes;
+        let now = self.started.elapsed().as_millis() as u64;
+        self.priority_since_ms.store(now, Ordering::Relaxed);
         self.priority_chunk.store(idx, Ordering::Relaxed);
         let jump = prev.abs_diff(start);
         if self.cfg.seek_priority && jump > chunk_bytes {
@@ -856,12 +945,12 @@ impl Session {
             } else {
                 self.cfg.seek_pause_ms
             };
-            let now = self.started.elapsed().as_millis() as u64;
             self.prefetch_pause_until_ms
                 .store(now.saturating_add(pause), Ordering::Relaxed);
             self.seek_pauses.fetch_add(1, Ordering::Relaxed);
             wp_core::log_debug!("wp-stream", "seek 到 {start}，暂停后台预读 {pause}ms");
         }
+        PriorityGuard { session: self, idx }
     }
 
     /// 「先回 headers 再流式回正文」的首字节引导：直接向上游取一小段（不经缓存），
@@ -914,8 +1003,11 @@ impl Session {
                 .await
                 .map_err(|e| io::Error::other(format!("上游读取失败：{e}")))?;
             // 播放器已拿到目标块 → 解除 seek 暂停，恢复后台预读
-            if idx == self.priority_chunk.load(Ordering::Relaxed) {
-                self.priority_chunk.store(u64::MAX, Ordering::Relaxed);
+            if self
+                .priority_chunk
+                .compare_exchange(idx, u64::MAX, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
                 self.prefetch_pause_until_ms.store(0, Ordering::Relaxed);
             }
             let (cs, ce) = self
@@ -1206,79 +1298,187 @@ impl Session {
         if self.cfg.readahead_bytes == 0 || self.total == 0 {
             return;
         }
-        let me = self.clone();
-        tokio::spawn(async move { me.prefetch_loop().await });
+        // 预读循环只持 Weak<Session>：sleep 期间不拖住 Session/CacheEntry 的 Arc，
+        // 关闭会话后缓存能立即释放（否则已完成的 `.data` 会被 LRU 误判为「仍在使用中」）。
+        let weak = Arc::downgrade(self);
+        let handle = tokio::spawn(async move { Self::prefetch_loop(weak).await });
+        if let Ok(mut slot) = self.prefetch_task.lock() {
+            *slot = Some(handle);
+        }
+    }
+
+    /// 停止后台预读循环（关闭会话时调用）：abort + closed 标志，立即停止调度新块。
+    fn stop_prefetch(&self) {
+        if let Ok(mut slot) = self.prefetch_task.lock() {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+            }
+        }
     }
 
     /// 后台预读：从播放位置起维护 `effective_readahead` 窗口，多连接预取缺失块。
     ///
     /// task-18：seek 时暂停（`prefetch_pause_until_ms`）、代次取消（`seek_gen`）、
     /// 弱网自动降窗（`effective_readahead`）、播放器等待中的块让路。
-    async fn prefetch_loop(self: Arc<Self>) {
-        let sem = Arc::new(Semaphore::new(self.cfg.parallel_fetches.max(1)));
+    ///
+    /// task-29：`prefetch_all=true` 时忽略窗口上限，从当前块起环形覆盖全部缺失块
+    /// （先当前位置及之后，再回头补 seek 之前的块）直到 `cache.is_complete()`；
+    /// `Failed`（瞬时上游失败 / 被 seek 取消）块按指数退避重试，不再永久跳过；
+    /// 优先块仅在请求活跃期间让路（请求结束即由 [`PriorityGuard`] 释放，超时仅作兜底）。
+    /// 关闭 / 熔断 / seek 暂停语义保持不变。
+    async fn prefetch_loop(weak: Weak<Self>) {
+        let Some(initial) = weak.upgrade() else {
+            return;
+        };
+        let sem = Arc::new(Semaphore::new(initial.cfg.parallel_fetches.max(1)));
+        drop(initial);
         loop {
-            if self.closed.load(Ordering::Relaxed) || self.fatal.load(Ordering::Relaxed) {
+            let Some(me) = weak.upgrade() else {
                 return;
-            }
-            if self.cache.is_complete() {
-                return;
-            }
-            let now_ms = self.started.elapsed().as_millis() as u64;
-            if now_ms < self.prefetch_pause_until_ms.load(Ordering::Relaxed) {
-                tokio::time::sleep(PREFETCH_TICK).await;
-                continue;
-            }
-            let gen = self.seek_gen.load(Ordering::Relaxed);
-            let window = self.effective_readahead.load(Ordering::Relaxed);
-            if window == 0 {
-                tokio::time::sleep(PREFETCH_TICK).await;
-                continue;
-            }
-            let pos = self
-                .position
-                .load(Ordering::Relaxed)
-                .min(self.total.saturating_sub(1));
-            let window_end = pos.saturating_add(window).min(self.total);
-            let chunk_bytes = self.cache.chunk_bytes().max(1);
-            let first = pos / chunk_bytes;
-            let last = window_end.saturating_sub(1) / chunk_bytes;
-            let priority = self.priority_chunk.load(Ordering::Relaxed);
-            let mut spawned = 0usize;
-            let mut idx = first;
-            while idx <= last {
-                if idx >= self.cache.chunk_count() {
-                    break;
+            };
+            // 本 tick 结束后的等待（毫秒）：0 = 本轮确实 spawn 了新任务，让出后立即下一轮。
+            let wait_ms: u64;
+            {
+                if me.closed.load(Ordering::Relaxed) || me.fatal.load(Ordering::Relaxed) {
+                    return;
                 }
-                if idx == priority {
-                    // 播放器请求路径会优先下载该块，预读不抢
-                    idx += 1;
-                    continue;
-                }
-                match self.cache.chunk_state(idx) {
-                    ChunkState::Ready | ChunkState::Loading | ChunkState::Failed(_) => {}
-                    ChunkState::Missing => {
-                        let Ok(permit) = sem.clone().try_acquire_owned() else {
-                            break;
+                let now_ms = me.started.elapsed().as_millis() as u64;
+                if now_ms < me.prefetch_pause_until_ms.load(Ordering::Relaxed) {
+                    wait_ms = PREFETCH_TICK.as_millis() as u64;
+                } else {
+                    // prefetch_all：失败重试按指数退避（最多睡一个 tick，以便及时响应关闭/seek）。
+                    let backoff_until = if me.cfg.prefetch_all {
+                        me.prefetch_backoff_until_ms.load(Ordering::Relaxed)
+                    } else {
+                        0
+                    };
+                    let window = me.effective_readahead.load(Ordering::Relaxed);
+                    if now_ms < backoff_until {
+                        wait_ms =
+                            (backoff_until - now_ms).clamp(1, PREFETCH_TICK.as_millis() as u64);
+                    } else if me.cache.is_complete() {
+                        return;
+                    } else if !me.cfg.prefetch_all && window == 0 {
+                        // 旧窗口语义：readahead=0（含弱网降级到 0）= 暂停预读。
+                        // prefetch_all 只受 spawn_prefetch 的 readahead_bytes==0 总开关约束。
+                        wait_ms = PREFETCH_TICK.as_millis() as u64;
+                    } else {
+                        let gen = me.seek_gen.load(Ordering::Relaxed);
+                        let pos = me
+                            .position
+                            .load(Ordering::Relaxed)
+                            .min(me.total.saturating_sub(1));
+                        let chunk_bytes = me.cache.chunk_bytes().max(1);
+                        let n_chunks = me.cache.chunk_count();
+                        let first = (pos / chunk_bytes).min(n_chunks.saturating_sub(1));
+                        let priority = me.priority_chunk.load(Ordering::Relaxed);
+                        // 播放器优先块在请求仍活跃期间让路（请求结束由 PriorityGuard 清除）；
+                        // 这里的超时只是极端兜底（客户端一直不读导致 handler 永久阻塞），
+                        // 避免该块被永久留在跳过集里导致永远不 complete。
+                        // 正常等待中该块是 Loading，下面的状态判断本来也不会重复下载。
+                        let priority_fresh = priority != u64::MAX
+                            && now_ms.saturating_sub(
+                                me.priority_since_ms.load(Ordering::Relaxed),
+                            ) < PRIORITY_HOLD_MS;
+                        // 本轮扫描序列：prefetch_all = 从当前块起环形全部块；否则 = 旧 readahead 窗口。
+                        // 用 (start, len) 迭代而非分配 Vec，避免大文件（最多 65536 块）每 tick 堆分配。
+                        let (scan_start, scan_len) = if me.cfg.prefetch_all {
+                            (first, n_chunks)
+                        } else {
+                            let window_end = pos.saturating_add(window).min(me.total);
+                            let last = (window_end.saturating_sub(1) / chunk_bytes)
+                                .min(n_chunks.saturating_sub(1));
+                            (first, last.saturating_sub(first).saturating_add(1))
                         };
-                        spawned += 1;
-                        let me = self.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            // 预读代次取消：seek 后旧任务不再下载
-                            if me.seek_gen.load(Ordering::Relaxed) != gen {
-                                return;
+                        let mut spawned = 0usize;
+                        for off in 0..scan_len {
+                            let idx = if me.cfg.prefetch_all {
+                                (scan_start + off) % n_chunks.max(1)
+                            } else {
+                                scan_start + off
+                            };
+                            if idx == priority && (!me.cfg.prefetch_all || priority_fresh) {
+                                // 播放器请求路径会优先下载该块，预读不抢
+                                continue;
                             }
-                            let _ = me.ensure_chunk_gen(idx, Some(gen)).await;
-                        });
+                            let retriable = match me.cache.chunk_state(idx) {
+                                ChunkState::Ready | ChunkState::Loading => false,
+                                ChunkState::Missing => true,
+                                // 旧窗口语义保持跳过 Failed；prefetch_all 要「最终全缓存」，
+                                // 失败或被 seek 取消（Failed）的块必须退避重试。
+                                ChunkState::Failed(_) => me.cfg.prefetch_all,
+                            };
+                            if !retriable {
+                                continue;
+                            }
+                            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                                break;
+                            };
+                            spawned += 1;
+                            let task_session = me.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                // 预读代次取消：seek 后旧任务不再下载
+                                if task_session.seek_gen.load(Ordering::Relaxed) != gen {
+                                    return;
+                                }
+                                match task_session.ensure_chunk_gen(idx, Some(gen)).await {
+                                    Ok(()) => {
+                                        if task_session.cfg.prefetch_all {
+                                            // 有块成功 → 清零连续失败计数并解除退避。
+                                            task_session
+                                                .prefetch_failures
+                                                .store(0, Ordering::Relaxed);
+                                            task_session
+                                                .prefetch_backoff_until_ms
+                                                .store(0, Ordering::Relaxed);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        // seek 取消不算上游失败（不拖慢 seek 后补块）；
+                                        // 真实失败才累计并按指数退避，避免上游持续失败时刷请求。
+                                        if task_session.cfg.prefetch_all && !e.is_canceled() {
+                                            let n = task_session
+                                                .prefetch_failures
+                                                .fetch_add(1, Ordering::Relaxed)
+                                                + 1;
+                                            let delay = prefetch_retry_delay_ms(n);
+                                            let now = task_session.started.elapsed().as_millis()
+                                                as u64;
+                                            task_session.prefetch_backoff_until_ms.fetch_max(
+                                                now.saturating_add(delay),
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        wait_ms = if spawned == 0 {
+                            PREFETCH_TICK.as_millis() as u64
+                        } else {
+                            0
+                        };
                     }
                 }
-                idx += 1;
             }
-            if spawned == 0 {
-                tokio::time::sleep(PREFETCH_TICK).await;
+            // 进入等待前释放本轮 Arc：sleep 期间不拖住 Session/CacheEntry，
+            // 关闭会话后缓存可立即释放（在途下载任务仍各自持有 Arc，直至收尾）。
+            drop(me);
+            if wait_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            } else {
+                // 让刚 spawn 的预读任务先跑（同块去重/状态推进），也避免紧凑空转。
+                tokio::task::yield_now().await;
             }
         }
     }
+}
+
+/// prefetch_all 预读失败退避：200ms 起指数增长，封顶 3s。
+fn prefetch_retry_delay_ms(consecutive_failures: u64) -> u64 {
+    let shift = consecutive_failures.saturating_sub(1).min(5);
+    (PREFETCH_RETRY_BASE_MS << shift).min(PREFETCH_RETRY_MAX_MS)
 }
 
 async fn write_416(stream: &mut TcpStream, total: u64, keep_alive: bool) -> io::Result<()> {
@@ -1345,6 +1545,19 @@ mod tests {
         let e = EffectiveConfig::from(&cfg);
         assert_eq!(e.chunk_bytes, 1);
         assert_eq!(e.parallel_fetches, 1);
+        assert!(e.prefetch_all, "默认保持 prefetch_all=true");
+    }
+
+    #[test]
+    fn prefetch_retry_backoff_grows_and_is_bounded() {
+        assert_eq!(prefetch_retry_delay_ms(0), PREFETCH_RETRY_BASE_MS);
+        assert_eq!(prefetch_retry_delay_ms(1), 200);
+        assert_eq!(prefetch_retry_delay_ms(2), 400);
+        assert_eq!(prefetch_retry_delay_ms(3), 800);
+        assert_eq!(prefetch_retry_delay_ms(4), 1600);
+        assert_eq!(prefetch_retry_delay_ms(5), 3000);
+        assert_eq!(prefetch_retry_delay_ms(6), PREFETCH_RETRY_MAX_MS);
+        assert_eq!(prefetch_retry_delay_ms(1000), PREFETCH_RETRY_MAX_MS);
     }
 
     #[test]

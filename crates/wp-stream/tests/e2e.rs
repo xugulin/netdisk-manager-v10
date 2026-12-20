@@ -60,6 +60,8 @@ struct RecordedRequest {
 struct MockState {
     /// 固定返回的状态码（非空时优先于正常处理），用于制造 403/500。
     forced_status: Mutex<Option<u16>>,
+    /// 接下来 N 个请求返回 500（模拟瞬时网络/上游失败），用于验证预读失败重试。
+    transient_failures: AtomicUsize,
     /// 记录收到的请求。
     requests: Mutex<Vec<RecordedRequest>>,
 }
@@ -70,6 +72,25 @@ impl MockState {
     }
     fn set_forced_status(&self, status: Option<u16>) {
         *self.forced_status.lock().unwrap() = status;
+    }
+    fn fail_next(&self, n: usize) {
+        self.transient_failures.store(n, Ordering::SeqCst);
+    }
+    /// 若还有待消费的瞬时失败次数则消费一次并返回 true。
+    fn take_transient_failure(&self) -> bool {
+        let mut cur = self.transient_failures.load(Ordering::SeqCst);
+        while cur > 0 {
+            match self.transient_failures.compare_exchange(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(now) => cur = now,
+            }
+        }
+        false
     }
     fn requests(&self) -> Vec<RecordedRequest> {
         self.requests.lock().unwrap().clone()
@@ -125,7 +146,10 @@ async fn serve_mock_conn(
         return;
     };
     state.requests.lock().unwrap().push(req.clone());
-    let forced = *state.forced_status.lock().unwrap();
+    let mut forced = *state.forced_status.lock().unwrap();
+    if forced.is_none() && state.take_transient_failure() {
+        forced = Some(500);
+    }
     if let Some(code) = forced {
         let reason = match code {
             403 => "Forbidden",
@@ -315,6 +339,7 @@ fn test_config(cache_dir: &Path, chunk: u64, readahead: u64) -> StreamConfig {
         seek_pause_ms: 400,
         adaptive_weak_mbps: 20.0,
         weak_readahead_bytes: 32 * 1024 * 1024,
+        prefetch_all: false,
         failure_breaker_threshold: 2,
     }
 }
@@ -956,6 +981,8 @@ use std::sync::atomic::AtomicUsize as T18AtomicUsize;
 struct RateUpstream {
     url: String,
     hits: Arc<T18AtomicUsize>,
+    /// 固定返回的状态码（非空时在延迟后返回该错误，用于制造瞬时/持续失败）。
+    forced_status: Arc<Mutex<Option<u16>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -971,6 +998,7 @@ struct RateState {
     rate_bps: u64,
     sem: Option<Arc<tokio::sync::Semaphore>>,
     hits: Arc<T18AtomicUsize>,
+    forced_status: Arc<Mutex<Option<u16>>>,
 }
 
 impl RateUpstream {
@@ -978,6 +1006,7 @@ impl RateUpstream {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let hits = Arc::new(T18AtomicUsize::new(0));
+        let forced_status = Arc::new(Mutex::new(None));
         let st = Arc::new(RateState {
             body: Arc::new(body),
             delay,
@@ -988,6 +1017,7 @@ impl RateUpstream {
                 Some(Arc::new(tokio::sync::Semaphore::new(concurrency)))
             },
             hits: hits.clone(),
+            forced_status: forced_status.clone(),
         });
         let task = tokio::spawn(async move {
             loop {
@@ -1003,8 +1033,13 @@ impl RateUpstream {
         Self {
             url: format!("http://127.0.0.1:{port}/file"),
             hits,
+            forced_status,
             task,
         }
+    }
+
+    fn set_forced_status(&self, status: Option<u16>) {
+        *self.forced_status.lock().unwrap() = status;
     }
 }
 
@@ -1022,6 +1057,14 @@ async fn serve_rate_conn(mut stream: TcpStream, st: Arc<RateState>) {
     };
     if !st.delay.is_zero() {
         tokio::time::sleep(st.delay).await;
+    }
+    let forced = *st.forced_status.lock().unwrap();
+    if let Some(code) = forced {
+        let resp =
+            format!("HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return;
     }
     let total = st.body.len() as u64;
     let (start, end) = match req.headers.get("range") {
@@ -1091,6 +1134,7 @@ fn adaptive_config(
         seek_pause_ms: 400,
         adaptive_weak_mbps: 20.0,
         weak_readahead_bytes: 8 * 1024 * 1024,
+        prefetch_all: false,
         failure_breaker_threshold: 2,
     }
 }
@@ -1562,5 +1606,523 @@ async fn session_rebuild_resets_fatal_and_trips_again_bounded() {
             "第 {i} 轮换链应被熔断限制：restarts={restarts} consecutive={consec}"
         );
     }
+    cleanup(&proxy).await;
+}
+
+// ───────────────────────── task-29：prefetch_all 全文件缓存 ─────────────────────────
+
+/// 等待后台预读把整个缓存文件填满（task-29）；超时返回最后一次统计，由调用方断言。
+async fn wait_until_complete(
+    proxy: &StreamProxy,
+    token: &str,
+    timeout: Duration,
+) -> wp_stream::StreamStats {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let stats = proxy.stats(token).expect("流会话应仍存在");
+        if stats.complete || Instant::now() >= deadline {
+            return stats;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[test]
+fn default_config_enables_prefetch_all() {
+    let cfg = StreamConfig::default();
+    assert!(cfg.prefetch_all, "task-29：默认应持续缓存整个文件直到 complete");
+    assert_eq!(cfg.readahead_bytes, 128 * 1024 * 1024);
+}
+
+/// prefetch_all=true 时，即使 readahead 窗口只有 1 字节（远小于一个块），
+/// 后台预读也应把窗口之外的缺失块全部缓存完（含不足一整块的尾块）。
+#[tokio::test]
+async fn prefetch_all_caches_whole_file_with_tiny_readahead() {
+    let tmp = TempDir::new("t29-tiny");
+    let chunk = 64 * 1024u64;
+    let data = body_of((10 * chunk + 1234) as usize); // 11 块，最后一块不足 chunk
+    let mock = MockUpstream::start(data.clone(), true).await;
+    let provider = MockProvider::new(mock.url.clone(), data.len() as u64);
+    let mut cfg = test_config(tmp.path(), chunk, 1); // 窗口 1 字节
+    cfg.prefetch_all = true;
+    let proxy = StreamProxy::new(cfg);
+    let handle = proxy.open_with_provider(provider, "/v.mp4").await.unwrap();
+
+    let stats = wait_until_complete(&proxy, &handle.token, Duration::from_secs(10)).await;
+    assert!(
+        stats.complete,
+        "prefetch_all 应缓存全文件（含窗口外的块）：{stats:?}"
+    );
+    assert_eq!(stats.buffered_bytes, data.len() as u64);
+    assert_eq!(stats.total_bytes, data.len() as u64);
+
+    // 全部块 Ready 后，整文件读取应完全命中缓存、不再打上游，且字节正确
+    let hits_before = mock.state.hits();
+    let full = client()
+        .get(&handle.url)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(full.as_ref(), data.as_slice());
+    assert_eq!(mock.state.hits(), hits_before, "全文件应已命中缓存");
+    cleanup(&proxy).await;
+}
+
+/// readahead_bytes=0 仍是「显式关闭后台预读」的总开关（spawn_prefetch 不启动）：
+/// 即使 prefetch_all=true 也不会自行全缓存；这是文档化的 opt-out，避免冒烟/基准误下整文件。
+#[tokio::test]
+async fn prefetch_all_keeps_readahead_zero_as_explicit_off() {
+    let tmp = TempDir::new("t29-off");
+    let chunk = 64 * 1024u64;
+    let data = body_of((4 * chunk) as usize);
+    let mock = MockUpstream::start(data.clone(), true).await;
+    let provider = MockProvider::new(mock.url.clone(), data.len() as u64);
+    let mut cfg = test_config(tmp.path(), chunk, 0);
+    cfg.prefetch_all = true;
+    let proxy = StreamProxy::new(cfg);
+    let handle = proxy.open_with_provider(provider, "/v.mp4").await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let stats = proxy.stats(&handle.token).unwrap();
+    assert!(
+        !stats.complete,
+        "readahead_bytes=0 显式关闭预读，不应自行全缓存：{stats:?}"
+    );
+    assert_eq!(stats.buffered_bytes, 0);
+    assert_eq!(mock.state.hits(), 0, "readahead=0 时后台不应发起任何上游请求");
+    cleanup(&proxy).await;
+}
+
+/// prefetch_all=false 保持旧窗口语义：只缓存播放位置之后的 readahead 窗口，
+/// 窗口外（更后面的块）绝不被预读；窗口随播放位置移动。
+#[tokio::test]
+async fn prefetch_all_false_keeps_readahead_window_semantics() {
+    let tmp = TempDir::new("t29-window");
+    let chunk = 64 * 1024u64;
+    let data = body_of((7 * chunk) as usize); // 7 块
+    let mock = MockUpstream::start(data.clone(), true).await;
+    let provider = MockProvider::new(mock.url.clone(), data.len() as u64);
+    // test_config 默认 prefetch_all=false；窗口 128KB = 2 块
+    let proxy = StreamProxy::new(test_config(tmp.path(), chunk, 2 * chunk));
+    let handle = proxy.open_with_provider(provider, "/v.mp4").await.unwrap();
+
+    let mut buffered = 0u64;
+    for _ in 0..100 {
+        buffered = proxy.stats(&handle.token).unwrap().buffered_bytes;
+        if buffered >= 2 * chunk {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(buffered, 2 * chunk, "旧窗口应只缓存前 2 块：{buffered}");
+    // 再等一会：窗口外的块仍不应被预读
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let stats = proxy.stats(&handle.token).unwrap();
+    assert!(
+        !stats.complete,
+        "prefetch_all=false 不应越窗缓存全文件：{stats:?}"
+    );
+    assert_eq!(
+        stats.buffered_bytes,
+        2 * chunk,
+        "旧窗口外的块不应被预读：{stats:?}"
+    );
+    assert_eq!(mock.state.hits(), 2, "旧窗口只应请求 2 块");
+
+    // 远距离读取后窗口跟随播放位置（只新增目标块，仍不全缓存）
+    let (status, body, _) = read_range_via_proxy(&handle.url, 6 * chunk, 6 * chunk + 1023).await;
+    assert_eq!(status, 206);
+    assert_eq!(
+        body.as_slice(),
+        &data[(6 * chunk) as usize..(6 * chunk + 1024) as usize]
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stats = proxy.stats(&handle.token).unwrap();
+    assert!(
+        !stats.complete,
+        "旧窗口语义下移窗后仍不应全缓存：{stats:?}"
+    );
+    assert_eq!(
+        stats.buffered_bytes,
+        3 * chunk,
+        "旧窗口应只新增 seek 目标块：{stats:?}"
+    );
+    cleanup(&proxy).await;
+}
+
+/// prefetch_all=true 时，预读块遇到瞬时上游失败（500，换链次数 0 直接落 Failed）
+/// 也必须重试，最终把全文件缓存完（旧实现跳过 Failed → 永远不 complete）。
+#[tokio::test]
+async fn prefetch_all_retries_failed_chunks_until_complete() {
+    let tmp = TempDir::new("t29-retry");
+    let chunk = 64 * 1024u64;
+    let data = body_of((8 * chunk) as usize);
+    let mock = MockUpstream::start(data.clone(), true).await;
+    // 前 2 个上游请求（初始并行预读的 2 块）返回 500，之后恢复
+    mock.state.fail_next(2);
+    let provider = MockProvider::new(mock.url.clone(), data.len() as u64);
+    let mut cfg = test_config(tmp.path(), chunk, chunk);
+    cfg.prefetch_all = true;
+    cfg.max_link_restarts = 0; // 单块首次失败即进入 Failed，验证预读层重试
+    let proxy = StreamProxy::new(cfg);
+    let handle = proxy.open_with_provider(provider, "/v.mp4").await.unwrap();
+
+    let stats = wait_until_complete(&proxy, &handle.token, Duration::from_secs(10)).await;
+    assert!(
+        stats.complete,
+        "瞬时失败后预读应重试并最终全缓存：{stats:?}"
+    );
+    assert_eq!(stats.buffered_bytes, data.len() as u64);
+    assert!(!stats.fatal, "HTTP 500 不应触发权限熔断：{stats:?}");
+
+    let hits_before = mock.state.hits();
+    let full = client()
+        .get(&handle.url)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(full.as_ref(), data.as_slice());
+    assert_eq!(mock.state.hits(), hits_before, "完成后应全命中缓存");
+    // 8 个块各成功 1 次 + 2 次 500；不应重复下载成功块
+    assert!(
+        (10..=12).contains(&hits_before),
+        "上游请求数应有界（预期 10~12）：{hits_before}"
+    );
+    cleanup(&proxy).await;
+}
+
+/// 远端 seek 后：预读应先覆盖当前位置之后，再回头补齐 seek 之前未缓存的块；
+/// 被 seek 取消的在途预读（本用例让其上游返回 500 → 代次检查 → Canceled → Failed）
+/// 也必须重试，最终全文件 complete，且取消不计错误。
+#[tokio::test]
+async fn prefetch_all_after_seek_caches_chunks_before_position() {
+    let tmp = TempDir::new("t29-seek");
+    let chunk = 64 * 1024u64;
+    let n_chunks = 12u64;
+    let data = body_of((n_chunks * chunk) as usize);
+    // 每请求 100ms：保证 seek 发生在初始预读在途时，seek 前有大量块未缓存
+    let up = RateUpstream::start(data.clone(), Duration::from_millis(100), 0, 0).await;
+    // 初始预读 0、1 块将收到 500（200ms 时恢复）；seek 后代次已变 → 它们按 Canceled 落 Failed
+    up.set_forced_status(Some(500));
+    let provider = MockProvider::new(up.url.clone(), data.len() as u64);
+    let mut cfg = adaptive_config(tmp.path(), chunk, chunk, false, 0, true);
+    cfg.prefetch_all = true;
+    cfg.parallel_fetches = 2;
+    cfg.seek_pause_ms = 150;
+    cfg.max_link_restarts = 2;
+    let proxy = StreamProxy::new(cfg);
+    let handle = proxy.open_with_provider(provider, "/v.mp4").await.unwrap();
+
+    // 等预读确实发起（此时 0、1 块在途）
+    let mut started = false;
+    for _ in 0..100 {
+        if up.hits.load(Ordering::SeqCst) >= 2 {
+            started = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(started, "预读应已发起初始请求");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // 远距离 seek 到第 8 块（> chunk_bytes → seek 让路 + 代次 +1；此刻初始预读仍在途）
+    let target = 8 * chunk;
+    let seek_task = tokio::spawn({
+        let url = handle.url.clone();
+        async move { read_range_via_proxy(&url, target, target + 4095).await }
+    });
+    // 等初始 0、1 块的上游响应（500）回来并被 seek 代次取消，再恢复上游
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    up.set_forced_status(None);
+    let (status, body, _) = seek_task.await.unwrap();
+    assert_eq!(status, 206, "seek 目标读取最终应成功（瞬时 500 经换链恢复）");
+    assert_eq!(
+        body.as_slice(),
+        &data[target as usize..(target + 4096) as usize]
+    );
+
+    let stats = wait_until_complete(&proxy, &handle.token, Duration::from_secs(15)).await;
+    assert!(
+        stats.complete,
+        "seek 后应最终缓存全文件（含被取消的旧预读块与 seek 前块）：{stats:?}"
+    );
+    assert_eq!(stats.buffered_bytes, data.len() as u64);
+    assert!(stats.seek_pauses >= 1, "远距离 seek 应触发预读暂停：{stats:?}");
+    assert_eq!(stats.errors, 0, "被 seek 取消的预读不应计错误：{stats:?}");
+
+    // 全部命中：读取 seek 之前的块不再打上游，字节正确
+    let hits_before = up.hits.load(Ordering::SeqCst);
+    let (status, pre_body, _) = read_range_via_proxy(&handle.url, 0, 2 * chunk - 1).await;
+    assert_eq!(status, 206);
+    assert_eq!(pre_body.as_slice(), &data[..(2 * chunk) as usize]);
+    assert_eq!(
+        up.hits.load(Ordering::SeqCst),
+        hits_before,
+        "seek 前块应已由后台补齐并命中缓存"
+    );
+    let full = client()
+        .get(&handle.url)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(full.as_ref(), data.as_slice());
+    assert_eq!(up.hits.load(Ordering::SeqCst), hits_before);
+    cleanup(&proxy).await;
+}
+
+/// 自适应 bootstrap 只直发小 Range（不经过 stream_range）时，也必须释放优先块，
+/// 否则预读会永远跳过该块 → 永远不 complete（GUI 弱网 cache_wait 会卡在 99%）。
+#[tokio::test]
+async fn prefetch_all_completes_after_bootstrap_only_range() {
+    let tmp = TempDir::new("t29-bootstrap");
+    let chunk = 128 * 1024u64;
+    let n_chunks = 8u64;
+    let data = body_of((n_chunks * chunk) as usize);
+    let up = RateUpstream::start(data.clone(), Duration::from_millis(50), 0, 0).await;
+    let provider = MockProvider::new(up.url.clone(), data.len() as u64);
+    // adaptive=true：小于 startup_first_bytes 的请求只走 bootstrap 直发
+    let mut cfg = adaptive_config(tmp.path(), chunk, chunk, true, 64 * 1024, true);
+    cfg.prefetch_all = true;
+    cfg.parallel_fetches = 2;
+    cfg.seek_pause_ms = 150;
+    let proxy = StreamProxy::new(cfg);
+    let handle = proxy.open_with_provider(provider, "/v.mp4").await.unwrap();
+
+    // 读第 5 块内 32KB：完全由 bootstrap 满足，不会调用 stream_range 清优先块
+    let target = 5 * chunk;
+    let (status, body, _) =
+        read_range_via_proxy(&handle.url, target, target + 32 * 1024 - 1).await;
+    assert_eq!(status, 206);
+    assert_eq!(
+        body.as_slice(),
+        &data[target as usize..(target + 32 * 1024) as usize]
+    );
+    let stats = proxy.stats(&handle.token).unwrap();
+    assert!(stats.seek_pauses >= 1, "远距离请求应记录 seek 暂停：{stats:?}");
+    assert_eq!(
+        stats.bootstrap_bytes,
+        32 * 1024,
+        "该小范围应由 bootstrap 直发：{stats:?}"
+    );
+
+    let stats = wait_until_complete(&proxy, &handle.token, Duration::from_secs(8)).await;
+    assert!(
+        stats.complete,
+        "bootstrap 直发后预读也应最终缓存全文件（含该优先块）：{stats:?}"
+    );
+    assert_eq!(stats.buffered_bytes, data.len() as u64);
+    assert_eq!(stats.errors, 0);
+    assert!(
+        stats.weak_network,
+        "该慢链路应被判为弱网（验证弱网下降级不阻断全文件缓存）：{stats:?}"
+    );
+    assert_eq!(
+        stats.effective_readahead_bytes, chunk,
+        "弱网降级窗口仍被记录（但不限制 prefetch_all 的全文件缓存）：{stats:?}"
+    );
+
+    // 该目标块应已由后台补齐，完整读取不再打上游
+    let hits_before = up.hits.load(Ordering::SeqCst);
+    let (status, got, _) = read_range_via_proxy(&handle.url, target, target + chunk - 1).await;
+    assert_eq!(status, 206);
+    assert_eq!(
+        got.as_slice(),
+        &data[target as usize..(target + chunk) as usize]
+    );
+    assert_eq!(
+        up.hits.load(Ordering::SeqCst),
+        hits_before,
+        "优先块应由后台预读缓存命中"
+    );
+    cleanup(&proxy).await;
+}
+
+/// 上游持续失败（500）时：prefetch_all 应指数退避重试（既不永久放弃，也不每个 tick 刷请求），
+/// 关闭会话后不再发起新请求。
+#[tokio::test]
+async fn prefetch_all_backs_off_on_persistent_failures_and_stops_on_close() {
+    let tmp = TempDir::new("t29-backoff");
+    let chunk = 64 * 1024u64;
+    let data = body_of((16 * chunk) as usize); // 16 块，若每 tick 重试会远超上限
+    let broken = MockUpstream::start(data.clone(), true).await;
+    broken.state.set_forced_status(Some(500));
+    let provider = MockProvider::new(broken.url.clone(), data.len() as u64);
+    let mut cfg = test_config(tmp.path(), chunk, chunk);
+    cfg.prefetch_all = true;
+    cfg.max_link_restarts = 0;
+    let proxy = StreamProxy::new(cfg);
+    let handle = proxy.open_with_provider(provider, "/v.mp4").await.unwrap();
+
+    // 首次 2 个并行预读失败 + 退避后至少再重试一轮；但不能每个 tick 都重试/扫遍所有块
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let hits = broken.state.hits();
+    assert!(
+        (4..=10).contains(&hits),
+        "持续 500 时应退避重试（预期 4~10 次请求），实际 {hits}"
+    );
+    let stats = proxy.stats(&handle.token).unwrap();
+    assert!(!stats.complete, "持续失败时不应假装完成：{stats:?}");
+    assert_eq!(stats.buffered_bytes, 0);
+    assert!(!stats.fatal, "HTTP 500 不应触发权限熔断：{stats:?}");
+
+    proxy.close(&handle.token);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let hits_after_close = broken.state.hits();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        broken.state.hits(),
+        hits_after_close,
+        "关闭会话后不应再发起预读请求"
+    );
+    assert!(proxy.stats(&handle.token).is_none(), "关闭后会话应移除");
+    cleanup(&proxy).await;
+}
+
+/// 上游正常但较慢时，关闭会话后预读应停止：只允许关闭瞬间在途的请求收尾，
+/// 之后不再 spawn 新块，直到会话移除。
+#[tokio::test]
+async fn prefetch_all_stops_spawning_after_close() {
+    let tmp = TempDir::new("t29-close");
+    let chunk = 64 * 1024u64;
+    let data = body_of((24 * chunk) as usize);
+    let up = RateUpstream::start(data.clone(), Duration::from_millis(60), 0, 0).await;
+    let provider = MockProvider::new(up.url.clone(), data.len() as u64);
+    let mut cfg = test_config(tmp.path(), chunk, chunk);
+    cfg.prefetch_all = true;
+    cfg.parallel_fetches = 2;
+    let proxy = StreamProxy::new(cfg);
+    let handle = proxy.open_with_provider(provider, "/v.mp4").await.unwrap();
+
+    let mut some = false;
+    for _ in 0..100 {
+        if proxy
+            .stats(&handle.token)
+            .map(|s| s.buffered_bytes > 0)
+            .unwrap_or(false)
+        {
+            some = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(some, "预读应已缓存部分块");
+    let before_close = proxy.stats(&handle.token).unwrap();
+    assert!(
+        !before_close.complete,
+        "测试应在预读未完成时关闭：{before_close:?}"
+    );
+
+    proxy.close(&handle.token);
+    tokio::time::sleep(Duration::from_millis(250)).await; // 关闭时在途请求（≤parallel_fetches）收尾
+    let hits_settled = up.hits.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        up.hits.load(Ordering::SeqCst),
+        hits_settled,
+        "关闭后不应继续 spawn 新预读请求"
+    );
+    assert!(proxy.stats(&handle.token).is_none(), "关闭后会话应移除");
+    cleanup(&proxy).await;
+}
+
+/// P1 回归（cache_wait 完成路径）：整文件缓存完成 → close 会话 → 切本地播放 `.data`。
+/// 之后打开别的网盘文件（总占用超 max_cache_bytes）时：
+/// * 容量未超限时不得清理任何 dead 缓存；
+/// * 超限时「最近完成」自动 pin 保护刚切本地播放的 `.data`，而不是一 open 就删掉/留孤儿；
+/// * 下一个完整缓存关闭后自动 pin 让位，旧的才会被 LRU 清理；显式 unpin 可立即释放。
+#[tokio::test]
+async fn completed_cache_survives_close_and_new_session_until_unpinned() {
+    let tmp = TempDir::new("t29-pin");
+    let chunk = 64 * 1024u64;
+    let data = body_of((4 * chunk) as usize); // 256KB / 文件（4 块）
+    let mock = MockUpstream::start(data.clone(), true).await;
+    let mut cfg = test_config(tmp.path(), chunk, chunk);
+    cfg.prefetch_all = true;
+    cfg.max_cache_bytes = 400 * 1024; // 两个文件 512KB > 400KB，制造 LRU 压力
+    let proxy = StreamProxy::new(cfg);
+    let open = |path: &'static str| {
+        let proxy = &proxy;
+        let mock = &mock;
+        let data = &data;
+        async move {
+            proxy
+                .open_with_provider(
+                    MockProvider::new(mock.url.clone(), data.len() as u64),
+                    path,
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // A：整文件缓存完成 → 记录 .data 路径 → close（GUI cache_wait 随即切本地播放）
+    let a = open("/a.mp4").await;
+    let a_stats = wait_until_complete(&proxy, &a.token, Duration::from_secs(10)).await;
+    assert!(a_stats.complete, "A 应整文件缓存完成：{a_stats:?}");
+    let a_path = proxy.cache_snapshot(&a.token).unwrap().data_path;
+    assert!(a_path.is_file());
+    proxy.close(&a.token);
+    assert!(proxy.stats(&a.token).is_none());
+    assert!(
+        proxy.is_cache_pinned(&a_path),
+        "完整缓存 close 后应自动固定为最近完成缓存"
+    );
+
+    // 打开新文件 B（总占用 512KB > 400KB）：A 的 .data 不应被 LRU 清理，且字节完整可读
+    let b = open("/b.mp4").await;
+    assert!(
+        a_path.is_file(),
+        "打开新文件/触发 LRU 后，已切本地播放的 .data 必须仍在"
+    );
+    assert_eq!(
+        std::fs::read(&a_path).expect("本地播放缓存文件应可读"),
+        data,
+        "本地播放的 .data 内容应完整"
+    );
+    let b_stats = wait_until_complete(&proxy, &b.token, Duration::from_secs(10)).await;
+    assert!(b_stats.complete, "B 应整文件缓存完成：{b_stats:?}");
+    let b_path = proxy.cache_snapshot(&b.token).unwrap().data_path;
+
+    // B 完成并关闭 → 自动 pin 让位给 B；旧的 A 变为可淘汰且超限 → 被 LRU 清理
+    proxy.close(&b.token);
+    assert!(
+        !a_path.exists(),
+        "自动 pin 让位后，旧的最近完成缓存应可被 LRU 清理"
+    );
+    assert!(b_path.is_file(), "新的最近完成缓存 B 应保留");
+    assert!(proxy.is_cache_pinned(&b_path));
+
+    // 打开 C：B 是最近完成自动 pin → 应保留；再完成 C 并显式 pin → 关闭后 B 让位被清理
+    let c = open("/c.mp4").await;
+    assert!(b_path.is_file(), "最近完成的 B 应受自动 pin 保护");
+    let c_stats = wait_until_complete(&proxy, &c.token, Duration::from_secs(10)).await;
+    assert!(c_stats.complete);
+    let c_path = proxy.cache_snapshot(&c.token).unwrap().data_path;
+    assert!(proxy.pin_cache(&c_path), "显式 pin 应成功");
+    proxy.close(&c.token);
+    assert!(!b_path.exists(), "旧自动 pin 让位后 B 应被清理");
+    assert!(c_path.is_file());
+    assert!(proxy.is_cache_pinned(&c_path));
+
+    // 打开 D：总占用 C(256)+D(256) > 400 → C 受保护仍在；显式 unpin C 后立即被清理
+    let d = open("/d.mp4").await;
+    let d_path = proxy.cache_snapshot(&d.token).unwrap().data_path;
+    assert!(c_path.is_file(), "已 pin 的 C 不应被新 open 的 LRU 清理");
+    assert!(proxy.unpin_cache(&c_path), "解除固定应返回 true");
+    assert!(
+        !c_path.exists(),
+        "解除固定且仍超限时应立即被 LRU 清理"
+    );
+    assert!(!proxy.is_cache_pinned(&c_path));
+    assert!(d_path.is_file(), "使用中的 D 不应被清理");
     cleanup(&proxy).await;
 }

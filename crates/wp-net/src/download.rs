@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use std::io::SeekFrom;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use wp_core::model::ProgressFn;
 use wp_core::{Error, Result};
 
@@ -156,20 +157,34 @@ pub async fn download(
         }
     }
 
-    // 是否走多段：要求已知大小、够大、当前没有可续传的半成品
+    // 是否走多段：要求已知大小、够大、当前没有可续传的 `.part` 半成品。
+    // task-30：多段失败**不再删除分片**；保留 `.part.N`，引擎重试时从已下载偏移续传，
+    // 避免百度等慢链路下载几分钟后因单个响应解码错误/断流而整文件重下。
     let have_partial = req.resume && fsize(&part) > 0;
+    let n_seg = segment_count(&req);
+    let have_segments = req.resume
+        && n_seg > 1
+        && (0..n_seg).any(|i| fsize(&seg_part_path(&req.dest, i)) > 0);
     if req.segments > 1
         && req.expected_size > req.segment_threshold
         && !have_partial
         && req.expected_size > 0
+        && (n_seg > 1 || have_segments)
     {
         match download_segmented(client, &req, &mut progress).await {
             Ok(n) => return Ok(n),
             Err(e) if e.is_canceled() => return Err(e),
             Err(e) => {
+                let progressed = (0..n_seg).any(|i| fsize(&seg_part_path(&req.dest, i)) > 0);
+                if progressed {
+                    wp_core::log_warn!(
+                        "下载",
+                        "多段下载中断（{e}）：已保留分片供重试续传（无需重启整个文件）"
+                    );
+                    return Err(e);
+                }
                 wp_core::log_debug!("下载", "多段下载失败（{e}），退回单连接");
-                // 清理分片后重试单连接
-                for i in 0..req.segments {
+                for i in 0..n_seg.max(req.segments) {
                     let _ = std::fs::remove_file(seg_part_path(&req.dest, i));
                 }
             }
@@ -177,6 +192,14 @@ pub async fn download(
     }
 
     download_single(client, &req, &mut progress).await
+}
+
+/// 实际使用的分片数（与 `download_segmented` 内部一致）。
+fn segment_count(req: &DownloadRequest) -> usize {
+    let total = req.expected_size;
+    req.segments
+        .clamp(2, 16)
+        .min((total / (256 * 1024)).max(2) as usize)
 }
 
 fn io_err(e: std::io::Error) -> Error {
@@ -417,14 +440,19 @@ async fn download_segmented(
     progress: &mut ProgressFn,
 ) -> Result<u64> {
     let total = req.expected_size;
-    let n = req
-        .segments
-        .clamp(2, 16)
-        .min((total / (256 * 1024)).max(2) as usize);
+    let n = segment_count(req);
     let seg_size = total / n as u64;
-    let counter = Arc::new(AtomicU64::new(0));
+    let existing_total: u64 = (0..n)
+        .map(|i| {
+            let start = i as u64 * seg_size;
+            let end = if i + 1 == n { total } else { (i as u64 + 1) * seg_size };
+            fsize(&seg_part_path(&req.dest, i)).min(end - start)
+        })
+        .sum();
+    let counter = Arc::new(AtomicU64::new(existing_total));
     let cancel = Arc::new(AtomicBool::new(false));
     let mut set = tokio::task::JoinSet::new();
+    let resume = req.resume;
 
     for i in 0..n {
         let start = i as u64 * seg_size;
@@ -441,8 +469,23 @@ async fn download_segmented(
         let counter = counter.clone();
         let cancel = cancel.clone();
         set.spawn(async move {
-            let mut file = tokio::fs::File::create(&dest).await.map_err(Error::Io)?;
-            let mut pos = start;
+            let seg_len = end - start;
+            let existing = if resume { fsize(&dest).min(seg_len) } else { 0 };
+            let mut pos = start + existing;
+            let mut file = if existing == 0 {
+                tokio::fs::File::create(&dest).await.map_err(Error::Io)?
+            } else {
+                let f = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&dest)
+                    .await
+                    .map_err(Error::Io)?;
+                f.set_len(existing).await.map_err(Error::Io)?;
+                f
+            };
+            if existing > 0 {
+                file.seek(SeekFrom::Start(existing)).await.map_err(Error::Io)?;
+            }
             // 每段内部按 max_span 再拆（0 = 整段一次请求，保持原行为）
             while pos < end {
                 let req_end = if max_span > 0 {
@@ -709,6 +752,34 @@ mod tests {
         assert_eq!(n, data.len() as u64);
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         assert!(!part_path(&dest).exists());
+    }
+
+    #[tokio::test]
+    async fn resumed_segmented_download_keeps_existing_ranges() {
+        // task-30：多段中断保留 .part.N；重试从各段已写偏移续传并正确合并。
+        let data = body();
+        let port = spawn_server(data.clone(), true);
+        let client = crate::client::build_client_default();
+        let dest = tmpfile("resume-seg.bin");
+        for i in 0..4 {
+            let _ = std::fs::remove_file(seg_part_path(&dest, i));
+        }
+        let _ = std::fs::remove_file(&dest);
+        let total = data.len() as u64;
+        let n = 2usize; // 100_000 / 256KiB → min 2
+        let seg_size = total / n as u64;
+        std::fs::write(seg_part_path(&dest, 0), &data[..20_000]).unwrap();
+        std::fs::write(seg_part_path(&dest, 1), &data[seg_size as usize..seg_size as usize + 10_000]).unwrap();
+        let mut req = DownloadRequest::new(format!("http://127.0.0.1:{port}/f"), &dest)
+            .expected_size(total)
+            .segments(4);
+        req.segment_threshold = 0;
+        let n_done = download(&client, req, Box::new(|_, _| true)).await.unwrap();
+        assert_eq!(n_done, total);
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        for i in 0..n {
+            assert!(!seg_part_path(&dest, i).exists());
+        }
     }
 
     #[tokio::test]

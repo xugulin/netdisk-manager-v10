@@ -307,6 +307,9 @@ pub(crate) async fn wait_task_if_any(
     }
     let started = Instant::now();
     let mut poll_errors = 0u32;
+    // task-30（借鉴光鸭批量助手）：固定 800ms 轮询在长任务上请求过多，改为 0.8→1.2→1.8→2.7→4s 退避
+    // （封顶 4s；总超时不变）。任务结束/失败仍然立即返回。
+    let mut poll_delay_ms: u64 = TASK_POLL_INTERVAL.as_millis() as u64;
     loop {
         match drive
             .api_post(
@@ -342,8 +345,14 @@ pub(crate) async fn wait_task_if_any(
         if started.elapsed() >= timeout {
             return Err(task_timeout_error(&task_id, timeout));
         }
-        tokio::time::sleep(TASK_POLL_INTERVAL).await;
+        tokio::time::sleep(Duration::from_millis(poll_delay_ms)).await;
+        poll_delay_ms = next_task_poll_delay_ms(poll_delay_ms);
     }
+}
+
+/// 光鸭批量操作任务轮询退避：800 → 1200 → 1800 → 2700 → 4000ms 封顶。
+fn next_task_poll_delay_ms(cur_ms: u64) -> u64 {
+    ((cur_ms.saturating_mul(3) / 2).max(800)).min(4000)
 }
 
 /// 列某个 `parentId` 下所有页；`parent_path` 用于拼统一逻辑路径。
@@ -1260,5 +1269,17 @@ mod tests {
             .unwrap_or_else(|_| panic!("无 taskId 不应发起轮询：{value}"));
             res.unwrap();
         }
+    }
+
+    #[test]
+    fn task_poll_backoff_grows_and_caps_at_4s() {
+        let mut d = 800u64;
+        let mut seq = vec![d];
+        for _ in 0..8 {
+            d = next_task_poll_delay_ms(d);
+            seq.push(d);
+        }
+        assert_eq!(&seq[..5], &[800, 1200, 1800, 2700, 4000]);
+        assert_eq!(*seq.last().unwrap(), 4000);
     }
 }
