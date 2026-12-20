@@ -191,8 +191,21 @@ impl MpvEngine {
         // 选项必须在 mpv_initialize 之前设置。
         let mut options = props::build_options(&config);
         for (name, value) in &options {
-            raw.set_option(name, value)
-                .map_err(|e| Error::other(format!("初始化 mpv 选项 {name}={value} 失败：{e}")))?;
+            if let Err(e) = raw.set_option(name, value) {
+                // `osc` 是 mpv 的 Lua 脚本选项：CI 构建的精简 LGPL libmpv 可能不带 Lua/OSC，
+                // 设置 `osc=no` 会返回 option not found。没有 OSC 本身就已经满足「不显示 OSC」
+                // 的需求，不应因此让整个引擎初始化失败（否则发行包真实播放完全不可用）。
+                if name == "osc" {
+                    wp_core::log_debug!(
+                        "播放器",
+                        "当前 libmpv 不支持 osc 选项（已忽略；将使用应用内控件）：{e}"
+                    );
+                    continue;
+                }
+                return Err(Error::other(format!(
+                    "初始化 mpv 选项 {name}={value} 失败：{e}"
+                )));
+            }
         }
         // 只有「最终 vo 是 libmpv」时才需要等渲染桥（headless 的 vo=null 不需要排队）。
         let final_vo = options
