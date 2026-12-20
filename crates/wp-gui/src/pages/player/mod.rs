@@ -4590,9 +4590,11 @@ mod tests {
 
     #[test]
     fn fullscreen_hover_edges_reveal_header_and_controls() {
-        let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
         let mut probe = |pointer: egui::Pos2| {
+            // Fresh context per probe: avoids hover state leaking between pointer positions
+            // (the test previously flaked under CPU load).
+            let ctx = egui::Context::default();
             let mut chrome = PlayerChrome::default();
             let input = egui::RawInput {
                 screen_rect: Some(screen),

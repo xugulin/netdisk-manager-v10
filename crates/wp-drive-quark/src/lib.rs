@@ -52,6 +52,12 @@ pub(crate) const QR_TIMEOUT_SECS: u64 = 300;
 
 pub(crate) const UA_QQ: &str = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 \
 (KHTML, like Gecko) Chrome/94.0.4606.71 Safari/537.36 Core/1.94.225.400 QQBrowser/12.2.5544.400";
+/// Quark desktop client UA (quark-cloud-drive). Only `file/download` uses this:
+/// with the browser UA Quark rejects >100MB files with 23018 `download file size limit`,
+/// while the client UA returns a normal signed OSS direct URL (verified on 172MB video).
+pub(crate) const UA_CLIENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+(KHTML, like Gecko) quark-cloud-drive/3.20.0 Chrome/112.0.5615.165 Electron/24.1.3.8 \
+Safari/537.36 Channel/pckk_other_ch";
 pub(crate) const UA_LOGIN: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36";
 pub(crate) const OSS_UA: &str =

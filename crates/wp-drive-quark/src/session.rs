@@ -11,7 +11,8 @@
 //! 原子写入并显式收紧到 0600。
 
 use crate::{
-    as_i64, as_str, build_url, check_business, classify_http_error, now_ms, now_ts, API_BASE, UA_QQ,
+    as_i64, as_str, build_url, check_business, classify_http_error, now_ms, now_ts, API_BASE, UA_CLIENT,
+    UA_QQ,
 };
 use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, SET_COOKIE};
 use reqwest::{Method, Response};
@@ -333,7 +334,7 @@ impl Api {
     // ───────────────────────── 请求 ─────────────────────────
 
     pub async fn get(&self, path: &str, extra: Vec<(String, String)>) -> Result<Value> {
-        self.request_inner(AuthMode::Required, API_BASE, Method::GET, path, extra, None)
+        self.request_inner(AuthMode::Required, API_BASE, Method::GET, path, extra, None, UA_QQ)
             .await
     }
 
@@ -345,6 +346,23 @@ impl Api {
             path,
             Vec::new(),
             Some(&body),
+            UA_QQ,
+        )
+        .await
+    }
+
+    /// Quark `file/download` with the desktop-client UA. With the browser UA,
+    /// Quark returns 23018 for files >100MB; the client UA returns a signed
+    /// OSS direct URL for the same file (verified 172MB video).
+    pub async fn post_download(&self, path: &str, body: Value) -> Result<Value> {
+        self.request_inner(
+            AuthMode::Required,
+            API_BASE,
+            Method::POST,
+            path,
+            Vec::new(),
+            Some(&body),
+            UA_CLIENT,
         )
         .await
     }
@@ -359,7 +377,7 @@ impl Api {
         path: &str,
         extra: Vec<(String, String)>,
     ) -> Result<Value> {
-        self.request_inner(AuthMode::Required, base, Method::GET, path, extra, None)
+        self.request_inner(AuthMode::Required, base, Method::GET, path, extra, None, UA_QQ)
             .await
     }
 
@@ -372,6 +390,7 @@ impl Api {
             path,
             Vec::new(),
             Some(&body),
+            UA_QQ,
         )
         .await
     }
@@ -383,7 +402,7 @@ impl Api {
         } else {
             AuthMode::Required
         };
-        self.request_inner(mode, API_BASE, Method::GET, "member", Vec::new(), None)
+        self.request_inner(mode, API_BASE, Method::GET, "member", Vec::new(), None, UA_QQ)
             .await
     }
 
@@ -416,6 +435,7 @@ impl Api {
         path: &str,
         extra: Vec<(String, String)>,
         body: Option<&Value>,
+        ua: &str,
     ) -> Result<Value> {
         let mut params = vec![
             ("pr".to_string(), "ucpro".to_string()),
@@ -461,7 +481,7 @@ impl Api {
                 .header(ORIGIN, "https://pan.quark.cn")
                 .header(REFERER, "https://pan.quark.cn/")
                 .header(CONTENT_TYPE, "application/json")
-                .header(reqwest::header::USER_AGENT, UA_QQ);
+                .header(reqwest::header::USER_AGENT, ua);
             if let Some(c) = cookie {
                 rb = rb.header(COOKIE, c);
             }

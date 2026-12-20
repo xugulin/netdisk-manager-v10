@@ -65,7 +65,7 @@ impl QuarkDrive {
     pub(crate) async fn fetch_download_info(&self, fid: &str) -> Result<Value> {
         let resp = self
             .api
-            .post("file/download", json!({"fids": [fid]}))
+            .post_download("file/download", json!({"fids": [fid]}))
             .await?;
         let data = data_of(&resp);
         pick_download_item(&data, fid).ok_or_else(|| {
@@ -87,34 +87,12 @@ impl QuarkDrive {
 
     /// 为已解析条目取播放/下载直链。
     ///
-    /// 夸克对大文件（实测 >100MB）的 `file/download` 返回 23018
-    /// `download file size limit`；视频可改走云端转码 HLS（`is_hls=true`，
-    /// 详见 [`crate::play`]），非视频只能返回可读业务错误。
+    /// 先按 Quark 客户端 UA 调 `file/download`：实测 >100MB 的大视频也能拿到
+    /// 普通签名 OSS 直链（`dl-pc-sz.pds.quark.cn`，支持 Range、单连接约 5MB/s）。
+    /// 若服务端仍返回 23018（`download file size limit`），视频回退云端转码 HLS
+    /// （`is_hls=true`，详见 [`crate::play`]）；非视频返回可读业务错误。
     pub(crate) async fn direct_link_for_entry(&self, entry: &RemoteEntry) -> Result<DirectLink> {
         let is_video = play::is_video_entry(entry);
-        // 大视频优先走云端转码（省掉一次注定失败的 file/download 请求）；
-        // 转码不可用时再退化到直链，由直链给出精确的可读错误。
-        if is_video && entry.size > play::DOWNLOAD_SIZE_LIMIT_BYTES {
-            match self.fetch_play_link(entry).await {
-                Ok(link) => {
-                    wp_core::log_debug!(
-                        "夸克",
-                        "大文件改走云端转码 HLS：{}（{:.1}MB）",
-                        entry.name,
-                        entry.size as f64 / 1048576.0
-                    );
-                    return Ok(link);
-                }
-                Err(e) if play::is_play_unavailable(&e) => {
-                    wp_core::log_warn!(
-                        "夸克",
-                        "大视频云端转码不可用，回退直链：{}",
-                        wp_core::error::err_line(&e)
-                    );
-                }
-                Err(e) => return Err(e),
-            }
-        }
         // 直链本身不强制 __puus，但下载会；顺手补一次（失败不阻塞取链接）。
         // 本地有效期已过时不直接判死：先强制刷新一次 __puus 再继续，
         // 真正失效会由服务端 401/403 返回 Auth 错误。
@@ -130,7 +108,15 @@ impl QuarkDrive {
                 // 未预先走 HLS 的视频（体积判据偏差/接口未给 size）在这里兜底。
                 if is_video {
                     return match self.fetch_play_link(entry).await {
-                        Ok(link) => Ok(link),
+                        Ok(link) => {
+                            wp_core::log_debug!(
+                                "夸克",
+                                "直链被限（23018），大文件改走云端转码 HLS：{}（{:.1}MB）",
+                                entry.name,
+                                entry.size as f64 / 1048576.0
+                            );
+                            Ok(link)
+                        }
                         Err(pe) if play::is_play_unavailable(&pe) => {
                             Err(play::download_limit_error(entry, true))
                         }
