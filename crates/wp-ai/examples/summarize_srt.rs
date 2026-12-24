@@ -75,6 +75,8 @@ async fn main() -> wp_core::Result<()> {
         }],
         offline_only: true,
         allow_during_playback: false,
+        use_local: true,
+        use_api: false,
     };
     let mut registry = ProviderRegistry::from_config(&ai_config);
     registry.register(mock);

@@ -348,6 +348,10 @@ pub(crate) fn ai_config(
         providers,
         offline_only,
         allow_during_playback,
+        // 旧测试 helper 语义：offline_only=false 时允许本地+远端混合（按新模式的本地优先排序，
+        // 需要按旧 priority 精确断言混合顺序的用例请显式设模式或只用同组 Provider）。
+        use_local: true,
+        use_api: true,
     }
 }
 
@@ -678,23 +682,28 @@ fn select_provider_filters_disabled_and_sorts_by_priority() {
 
 #[tokio::test]
 async fn fallback_uses_next_provider_when_priority_one_fails() {
-    let remote = Arc::new(
-        MockProvider::new("remote")
+    // 同一 API 组内：priority 1 的远端失败 → priority 50 的远端补充成功。
+    let primary = Arc::new(
+        MockProvider::new("primary")
             .with_kind(ProviderKind::RemoteOpenAi)
             .always_fail(),
     );
-    let local = Arc::new(MockProvider::new("local").with_translations(vec!["备用译文".into()]));
+    let backup = Arc::new(
+        MockProvider::new("backup")
+            .with_kind(ProviderKind::RemoteOpenAi)
+            .with_translations(vec!["备用译文".into()]),
+    );
     let cfg = ai_config(
         vec![
-            provider_cfg("remote", ProviderKind::RemoteOpenAi, true, 1),
-            provider_cfg("local", ProviderKind::LocalLlm, true, 50),
+            provider_cfg("primary", ProviderKind::RemoteOpenAi, true, 1),
+            provider_cfg("backup", ProviderKind::RemoteOpenAi, true, 50),
         ],
         false,
         false,
     );
     let mut registry = ProviderRegistry::from_config(&cfg);
-    registry.register(remote.clone());
-    registry.register(local.clone());
+    registry.register(primary.clone());
+    registry.register(backup.clone());
     let (translations, provider_id) = translate_with_fallback(
         &registry,
         AiTaskKind::TranslateSubtitles,
@@ -702,11 +711,11 @@ async fn fallback_uses_next_provider_when_priority_one_fails() {
         &TranslateOptions::default(),
     )
     .await
-    .expect("第二优先级应兜底成功");
-    assert_eq!(provider_id, "local");
+    .expect("同组第二优先级应兜底成功");
+    assert_eq!(provider_id, "backup");
     assert_eq!(translations, vec!["备用译文".to_string()]);
-    assert_eq!(remote.translate_calls(), 1);
-    assert_eq!(local.translate_calls(), 1);
+    assert_eq!(primary.translate_calls(), 1);
+    assert_eq!(backup.translate_calls(), 1);
 }
 
 #[tokio::test]
@@ -740,6 +749,112 @@ async fn offline_only_skips_remote_even_if_enabled() {
     assert_eq!(provider_id, "local");
     assert_eq!(translations, vec!["本地译文".to_string()]);
     assert_eq!(remote.translate_calls(), 0, "offline_only 不得调用远端");
+}
+
+#[test]
+fn mode_local_only_excludes_api_even_if_enabled() {
+    let mut cfg = ai_config(
+        vec![
+            provider_cfg("remote", ProviderKind::RemoteOpenAi, true, 1),
+            provider_cfg("local", ProviderKind::LocalLlm, true, 50),
+        ],
+        false,
+        false,
+    );
+    cfg.set_mode(true, false); // 仅本地
+    assert!(!cfg.mode_api());
+    assert!(select_provider(&cfg, ProviderKind::RemoteOpenAi).is_none());
+    assert_eq!(
+        select_provider(&cfg, ProviderKind::LocalLlm).map(|p| p.id.as_str()),
+        Some("local")
+    );
+    let ids: Vec<&str> = cfg.sorted_candidates().iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, vec!["local"]);
+}
+
+#[test]
+fn mode_api_only_excludes_local_even_if_enabled() {
+    let mut cfg = ai_config(
+        vec![
+            provider_cfg("remote", ProviderKind::RemoteOpenAi, true, 50),
+            provider_cfg("local", ProviderKind::LocalLlm, true, 1),
+        ],
+        false,
+        false,
+    );
+    cfg.set_mode(false, true); // 仅 API
+    assert!(!cfg.mode_local());
+    assert_eq!(
+        select_provider(&cfg, ProviderKind::LocalLlm).map(|p| p.id.as_str()),
+        None
+    );
+    assert_eq!(
+        select_provider(&cfg, ProviderKind::RemoteOpenAi).map(|p| p.id.as_str()),
+        Some("remote")
+    );
+    let ids: Vec<&str> = cfg.sorted_candidates().iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, vec!["remote"]);
+}
+
+#[test]
+fn mode_both_sorts_local_first_then_api() {
+    let cfg = ai_config(
+        vec![
+            provider_cfg("remote", ProviderKind::RemoteOpenAi, true, 1),
+            provider_cfg("local-b", ProviderKind::LocalLlm, true, 50),
+            provider_cfg("local-a", ProviderKind::LocalLlm, true, 10),
+        ],
+        false,
+        false,
+    );
+    assert!(cfg.mode_local() && cfg.mode_api());
+    assert_eq!(cfg.mode_label(), "本地优先 + API 补充");
+    let ids: Vec<&str> = cfg.sorted_candidates().iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, vec!["local-a", "local-b", "remote"]);
+    // 本地组在前：即便 API priority=1，也不能越过本地。
+    assert_eq!(cfg.sorted_candidates()[0].kind, ProviderKind::LocalLlm);
+}
+
+#[test]
+fn mode_normalize_migrates_old_offline_only_and_keeps_one_source() {
+    // 旧配置 offline_only=true + 默认 use_api=true → 收敛为仅本地。
+    let mut cfg = AiConfig {
+        offline_only: true,
+        use_local: true,
+        use_api: true,
+        ..Default::default()
+    };
+    cfg.normalize_mode();
+    assert!(cfg.mode_local() && !cfg.mode_api());
+    assert!(!cfg.use_api && cfg.offline_only);
+    assert_eq!(cfg.mode_label(), "仅本地模型");
+
+    // 旧逻辑在 player 面板勾选 offline_only 时，也同样收敛为仅本地。
+    cfg.set_mode(true, true);
+    cfg.offline_only = true;
+    cfg.normalize_mode();
+    assert!(!cfg.mode_api());
+
+    // use flags 都为 false 时至少回落为仅本地。
+    let mut none = AiConfig {
+        offline_only: false,
+        use_local: false,
+        use_api: false,
+        ..Default::default()
+    };
+    none.normalize_mode();
+    assert!(none.mode_local() && !none.mode_api());
+    assert_eq!(none.mode_label(), "仅本地模型");
+
+    // 同时选中 → 本地优先 + API 补充。
+    let mut both = AiConfig {
+        offline_only: false,
+        use_local: true,
+        use_api: true,
+        ..Default::default()
+    };
+    both.normalize_mode();
+    assert_eq!(both.mode_label(), "本地优先 + API 补充");
 }
 
 // ---------------------------------------------------------------------------

@@ -60,6 +60,8 @@ pub struct AiUi {
     pub remember_api_keys: bool,
     /// AI 配置页最近一次保存/载入提示。
     pub config_msg: String,
+    /// AI 配置页当前子 Tab：0 = 本地 AI 配置，1 = API 配置。
+    pub config_tab: u8,
 }
 
 /// `AI配置.json` 的序列化结构。
@@ -108,6 +110,7 @@ impl Default for AiUi {
             gen_lang: "zh-CN".into(),
             remember_api_keys: false,
             config_msg: String::new(),
+            config_tab: 0,
         }
     }
 }
@@ -145,6 +148,8 @@ impl AiUi {
                     saved.cfg.providers = default_ai_config().providers;
                 }
                 self.cfg = saved.cfg;
+                // 兼容旧配置 / player 面板 offline_only 开关：收敛为规范的本地/API 多选模式。
+                self.cfg.normalize_mode();
                 for p in &mut self.cfg.providers {
                     if let Some(k) = saved.api_keys.get(&p.id) {
                         p.api_key = k.clone();
@@ -170,6 +175,11 @@ impl AiUi {
                 self.auto_generate = saved.auto_generate;
                 self.privacy_ack = saved.privacy_ack;
                 self.remember_api_keys = saved.remember_api_keys;
+                self.config_tab = if !self.cfg.mode_local() && self.cfg.mode_api() {
+                    1
+                } else {
+                    0
+                };
                 self.config_msg = format!("已载入：{}", path.display());
                 true
             }
@@ -183,6 +193,8 @@ impl AiUi {
     /// 保存 AI 配置到数据目录 `AI配置.json`（原子写入）。
     /// 未勾选 `remember_api_keys` 时不会把任何 API Key 写入文件；勾选后明文写入本机文件。
     pub fn save_saved(&mut self, data_root: &Path) -> std::result::Result<PathBuf, String> {
+        // 保存前规范化：至少保留一个模型来源，并同步 offline_only/use_api。
+        self.cfg.normalize_mode();
         let mut api_keys = BTreeMap::new();
         if self.remember_api_keys {
             for p in &self.cfg.providers {
@@ -380,6 +392,8 @@ pub fn default_ai_config() -> AiConfig {
         ],
         offline_only: true,
         allow_during_playback: false,
+        use_local: true,
+        use_api: false,
     }
 }
 
@@ -502,7 +516,11 @@ pub fn show(player: &mut PlayerUi, t: &Theme, ui: &mut Ui, actions: &mut Vec<Pla
 
     // ── 状态行 ──
     let enabled = enabled_summary(&player.ai.cfg);
-    widgets::hint(ui, t, &enabled);
+    widgets::hint(
+        ui,
+        t,
+        &format!("{}｜模型来源：{}", enabled, player.ai.cfg.mode_label()),
+    );
     ui.label(
         RichText::new(&player.ai.status)
             .size(12.0)
@@ -652,7 +670,7 @@ pub fn show(player: &mut PlayerUi, t: &Theme, ui: &mut Ui, actions: &mut Vec<Pla
     widgets::hint(
         ui,
         t,
-        "隐私：默认本地优先（离线模式）；远端 Provider 会把字幕文本发送到你配置的服务。\n\
+        "隐私：模型来源与 Provider 在左侧「AI」配置页设置；远端 Provider 会把字幕文本发送到你配置的服务。\n\
          API Key 默认只保存在内存、不写日志；可在左侧「AI」配置页保存配置（勾选「记住 API Key」才落盘到本机）。",
     );
     ui.checkbox(
@@ -660,15 +678,22 @@ pub fn show(player: &mut PlayerUi, t: &Theme, ui: &mut Ui, actions: &mut Vec<Pla
         "我已了解数据外发范围（远端 Provider 时必选）",
     );
     ui.horizontal(|ui| {
-        let can_translate = player.ai.cfg.providers.iter().any(|p| p.enabled)
+        let has_allowed = player.ai.cfg.providers.iter().any(|p| {
+            player.ai.cfg.provider_allowed(p)
+                && matches!(
+                    p.kind,
+                    wp_ai::ProviderKind::RemoteOpenAi | wp_ai::ProviderKind::LocalLlm
+                )
+        });
+        let has_allowed_remote = player
+            .ai
+            .cfg
+            .providers
+            .iter()
+            .any(|p| player.ai.cfg.provider_allowed(p) && p.kind.is_remote());
+        let can_translate = has_allowed
             && !player.ai.busy
-            && (player.ai.privacy_ack
-                || !player
-                    .ai
-                    .cfg
-                    .providers
-                    .iter()
-                    .any(|p| p.enabled && p.kind == wp_ai::ProviderKind::RemoteOpenAi));
+            && (player.ai.privacy_ack || !has_allowed_remote);
         let btn = widgets::primary_button(ui, t, "🌐 翻译当前字幕（占位）");
         if btn.clicked() {
             if !can_translate {
@@ -698,9 +723,13 @@ pub fn show(player: &mut PlayerUi, t: &Theme, ui: &mut Ui, actions: &mut Vec<Pla
 
     // ── 全局开关 ──
     ui.add_space(6.0);
-    ui.checkbox(
-        &mut player.ai.cfg.offline_only,
-        "离线优先（只用本地 Provider）",
+    widgets::hint(
+        ui,
+        t,
+        &format!(
+            "模型来源：{}（本地 / API 多选请在左侧「AI」配置页顶部切换）",
+            player.ai.cfg.mode_label()
+        ),
     );
     ui.checkbox(
         &mut player.ai.cfg.allow_during_playback,
@@ -860,6 +889,8 @@ mod tests {
         assert_eq!(cfg.providers.len(), 3);
         assert!(cfg.offline_only);
         assert!(!cfg.allow_during_playback);
+        assert!(cfg.mode_local() && !cfg.mode_api(), "默认仅本地模型");
+        assert_eq!(cfg.mode_label(), "仅本地模型");
         // 默认只有本地 LLM 启用
         let enabled: Vec<&str> = cfg
             .providers
@@ -942,6 +973,7 @@ mod tests {
         ai.gen_lang = "en".into();
         ai.target_lang = "ja".into();
         ai.auto_generate = true;
+        ai.cfg.set_mode(true, true); // 本地优先 + API 补充
         if let Some(p) = ai
             .cfg
             .providers
@@ -963,6 +995,8 @@ mod tests {
         assert_eq!(ai2.gen_lang, "en");
         assert_eq!(ai2.target_lang, "ja");
         assert!(ai2.auto_generate);
+        assert!(ai2.cfg.mode_local() && ai2.cfg.mode_api());
+        assert_eq!(ai2.cfg.mode_label(), "本地优先 + API 补充");
         let remote = ai2
             .cfg
             .providers

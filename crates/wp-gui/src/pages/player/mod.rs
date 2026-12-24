@@ -2163,14 +2163,17 @@ impl App {
         };
         self.player.ai.autodetect_tools(&self.paths.root);
         // 没有已启用的转写 Provider 时，尝试自动启用配置完整的本地 Whisper。
+        let mode_local = self.player.ai.cfg.mode_local();
+        let mode_api = self.player.ai.cfg.mode_api();
         let has_transcriber = self.player.ai.cfg.providers.iter().any(|p| {
             p.enabled
-                && matches!(
-                    p.kind,
-                    wp_ai::ProviderKind::LocalWhisper | wp_ai::ProviderKind::RemoteOpenAi
-                )
+                && match p.kind {
+                    wp_ai::ProviderKind::LocalWhisper => mode_local,
+                    wp_ai::ProviderKind::RemoteOpenAi => mode_api,
+                    _ => false,
+                }
         });
-        if !has_transcriber {
+        if !has_transcriber && mode_local {
             if let Some(p) = self
                 .player
                 .ai
@@ -2216,7 +2219,8 @@ impl App {
             self.toast(
                 ToastKind::Error,
                 format!(
-                    "没有可用的字幕转写 Provider：请在 AI 面板配置并启用本地 Whisper（whisper-cli + ggml 模型）{detail}"
+                    "没有可用的字幕转写 Provider：请在 AI 面板配置并启用本地 Whisper（whisper-cli + ggml 模型）{detail}；当前模型来源：{}",
+                    self.player.ai.cfg.mode_label()
                 ),
             );
             return;

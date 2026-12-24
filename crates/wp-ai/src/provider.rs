@@ -2,10 +2,11 @@
 //!
 //! 候选选择规则（与 [`AiConfig::sorted_candidates`] 一致）：
 //! 1. `enabled == true`；
-//! 2. `offline_only == true` 时排除远端 Provider（隐私优先，即使它已启用）；
+//! 2. 模型来源模式：未选中本地则排除本地 Provider，未选中 API（或 `offline_only=true`）则排除远端；
+//!    本地 + API 同时选中时，本地候选全部失败后才用 API 补充（组内按 priority 升序）；
 //! 3. 能力矩阵 [`AiTaskKind::supports_provider`] 匹配该任务；
 //! 4. 已注册实例（[`build_provider_registry`] 会为启用的 Provider 自动构造实例）；
-//! 5. 按 `priority` 升序（数值小优先），同级保持配置顺序。
+//! 5. 本地组（0）在前、API 组（1）在后；组内 `priority` 升序（数值小优先），同级保持配置顺序。
 //!
 //! 回退语义：依次尝试候选，任何错误（含鉴权失败）都继续尝试下一个；用户取消
 //! （[`wp_core::Error::is_canceled`]）不触发回退。全部失败返回聚合错误（**不含 api_key**），
@@ -71,12 +72,11 @@ impl ProviderRegistry {
             .ai
             .providers
             .iter()
-            .filter(|p| p.enabled)
-            .filter(|p| !(self.ai.offline_only && p.kind.is_remote()))
+            .filter(|p| self.ai.provider_allowed(p))
             .filter(|p| task.supports_provider(p.kind))
             .filter_map(|p| self.providers.get(&p.id).map(|inst| (p, inst.clone())))
             .collect();
-        list.sort_by_key(|(p, _)| p.priority);
+        list.sort_by_key(|(p, _)| AiConfig::candidate_order_key(p));
         list
     }
 
@@ -86,11 +86,10 @@ impl ProviderRegistry {
             .ai
             .providers
             .iter()
-            .filter(|p| p.enabled)
-            .filter(|p| !(self.ai.offline_only && p.kind.is_remote()))
+            .filter(|p| self.ai.provider_allowed(p))
             .filter(|p| task.supports_provider(p.kind))
             .collect();
-        list.sort_by_key(|p| p.priority);
+        list.sort_by_key(|p| AiConfig::candidate_order_key(p));
         list
     }
 }
@@ -131,6 +130,11 @@ pub fn provider_statuses(registry: &ProviderRegistry) -> Vec<ProviderStatus> {
         .iter()
         .map(|p| {
             let registered = registry.is_registered(&p.id);
+            let mode_ok = if p.kind.is_local() {
+                ai.mode_local()
+            } else {
+                ai.mode_api()
+            };
             ProviderStatus {
                 id: p.id.clone(),
                 kind: p.kind,
@@ -139,7 +143,7 @@ pub fn provider_statuses(registry: &ProviderRegistry) -> Vec<ProviderStatus> {
                 model: p.model.clone(),
                 is_local: p.kind.is_local(),
                 registered,
-                usable: p.enabled && registered && !(ai.offline_only && p.kind.is_remote()),
+                usable: p.enabled && registered && mode_ok,
             }
         })
         .collect();
@@ -226,8 +230,14 @@ fn no_provider_error(registry: &ProviderRegistry, task: AiTaskKind) -> Error {
     if !ai.providers.iter().any(|p| p.enabled) {
         hints.push("没有任何已启用的 Provider");
     }
-    if ai.offline_only && ai.providers.iter().any(|p| p.enabled && p.kind.is_remote()) {
-        hints.push("offline_only 已开启，远端 Provider 被排除");
+    if !ai.mode_local() && !ai.mode_api() {
+        hints.push("未选择模型来源（本地 / API 至少勾选一项）");
+    }
+    if !ai.mode_api() && ai.providers.iter().any(|p| p.enabled && p.kind.is_remote()) {
+        hints.push("当前为仅本地模式（或 offline_only 开启），远端 Provider 被排除");
+    }
+    if !ai.mode_local() && ai.providers.iter().any(|p| p.enabled && p.kind.is_local()) {
+        hints.push("当前为仅 API 模式，本地 Provider 被排除");
     }
     if !ai
         .providers

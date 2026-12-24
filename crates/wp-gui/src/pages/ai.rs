@@ -17,6 +17,18 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let cfg_path = AiUi::config_path(&root);
     let mut save_now = false;
     let mut autodetect_now = false;
+    // 开发/截图联调钩子（不影响正常 UI 操作）：WP_AI_MODE=local|api|both，WP_AI_TAB=local|api。
+    if let Ok(m) = std::env::var("WP_AI_MODE") {
+        match m.to_ascii_lowercase().as_str() {
+            "local" => app.player.ai.cfg.set_mode(true, false),
+            "api" => app.player.ai.cfg.set_mode(false, true),
+            "both" => app.player.ai.cfg.set_mode(true, true),
+            _ => {}
+        }
+    }
+    if let Ok(tab) = std::env::var("WP_AI_TAB") {
+        app.player.ai.config_tab = if tab.eq_ignore_ascii_case("api") { 1 } else { 0 };
+    }
 
     egui::ScrollArea::vertical()
         .id_salt("ai_config_page_scroll")
@@ -27,7 +39,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             ui.set_max_width(page_w);
             let ai = &mut app.player.ai;
 
-            // ── 标题 + 顶部操作
+            // ── 第一行：标题 + AI 模式多选（本地 / API）+ 操作
+            let prev_local = ai.cfg.mode_local();
+            let prev_api = ai.cfg.mode_api();
+            let mut mode_local = prev_local;
+            let mut mode_api = prev_api;
+            let mut mode_changed = false;
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("🤖 AI 配置")
@@ -35,10 +52,19 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         .strong()
                         .color(t.text),
                 );
+                ui.add_space(6.0);
+                ui.label(RichText::new("AI 模式").size(12.5).color(t.text_weak));
+                if ui.checkbox(&mut mode_local, "💻 本地").changed() {
+                    mode_changed = true;
+                }
+                if ui.checkbox(&mut mode_api, "🌐 API").changed() {
+                    mode_changed = true;
+                }
+                ui.separator();
                 ui.label(
-                    RichText::new("AI 模型设置：Provider · 接口地址 · 模型 · API Key · 本地模型")
+                    RichText::new(ai.cfg.mode_label())
                         .size(12.0)
-                        .color(t.text_weak),
+                        .color(t.accent),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if widgets::primary_button(ui, &t, "💾 保存配置").clicked() {
@@ -49,56 +75,166 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     }
                 });
             });
+            if mode_changed {
+                // 至少保留一个模型来源：试图取消最后一个选项时自动恢复原选择。
+                if !mode_local && !mode_api {
+                    if prev_local {
+                        mode_local = true;
+                    } else {
+                        mode_api = true;
+                    }
+                }
+                ai.cfg.set_mode(mode_local, mode_api);
+                // 仅 API → 自动切 API Tab；仅本地 → 自动切本地 Tab；两者都选 → 保持当前 Tab。
+                if mode_api && !mode_local {
+                    ai.config_tab = 1;
+                } else if mode_local && !mode_api {
+                    ai.config_tab = 0;
+                }
+                ai.config_msg = format!(
+                    "AI 模式已切换为「{}」；点击「保存配置」后持久化",
+                    ai.cfg.mode_label()
+                );
+            }
+            // ── 第二行：多 Tab（本地 AI 配置 / API 配置，横向切换按钮）
+            let mut tab = ai.config_tab;
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(tab == 0, RichText::new("💻 本地 AI 配置").size(14.0))
+                    .clicked()
+                {
+                    tab = 0;
+                }
+                if ui
+                    .selectable_label(tab == 1, RichText::new("🌐 API 配置").size(14.0))
+                    .clicked()
+                {
+                    tab = 1;
+                }
+                ui.separator();
+                let count_here = ai
+                    .cfg
+                    .providers
+                    .iter()
+                    .filter(|p| p.kind.is_remote() == (tab == 1))
+                    .count();
+                let enabled_here = if tab == 1 {
+                    ai.cfg.mode_api()
+                } else {
+                    ai.cfg.mode_local()
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{}：{count_here} 个 Provider · {}",
+                        if tab == 1 { "API 模型" } else { "本地模型" },
+                        if enabled_here {
+                            "当前模式已启用"
+                        } else {
+                            "当前模式未勾选（仅编辑）"
+                        }
+                    ))
+                    .size(11.5)
+                    .color(if enabled_here { t.success } else { t.warning }),
+                );
+            });
+            if tab != ai.config_tab {
+                ai.config_tab = tab;
+            }
             widgets::hint(
                 ui,
                 &t,
-                "本页只做 AI 模型相关设置（Provider / 接口 / 模型 / API Key / 本地模型）；与播放器「AI 助手」共用 Provider 配置，保存后立即生效。\nAI 总开关、字幕与翻译语言、隐私确认、播放期开关请在播放器「AI 助手」中设置。",
+                "只选本地 → 只调用本地模型；只选 API → 只调用在线 API 模型；两者都选 → 本地优先，全部本地失败后再由 API 补充。\nAI 总开关、字幕/翻译语言、隐私、播放期开关在播放器「AI 助手」中设置；上方 Tab 只切换要查看/编辑的本地或 API 配置。",
             );
             ui.add_space(6.0);
 
-            // ── 模型总览（AI 设置页只做模型相关配置）
+            let tab_is_api = ai.config_tab == 1;
+            // ── 当前 Tab 总览 + API Key 保存选项 / 配置状态
             widgets::card(ui, &t, |ui| {
                 ui.set_min_width(ui.available_width());
+                let tab_enabled = if tab_is_api {
+                    ai.cfg.mode_api()
+                } else {
+                    ai.cfg.mode_local()
+                };
+                let tab_summary = {
+                    let ids: Vec<&str> = ai
+                        .cfg
+                        .providers
+                        .iter()
+                        .filter(|p| p.kind.is_remote() == tab_is_api && p.enabled)
+                        .map(|p| p.id.as_str())
+                        .collect();
+                    if ids.is_empty() {
+                        "无已启用的 Provider".to_string()
+                    } else {
+                        format!("已启用：{}", ids.join(" / "))
+                    }
+                };
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("AI 模型")
-                            .size(14.0)
-                            .strong()
-                            .color(t.text),
+                        RichText::new(if tab_is_api {
+                            "🌐 API AI 配置"
+                        } else {
+                            "💻 本地 AI 配置"
+                        })
+                        .size(14.5)
+                        .strong()
+                        .color(t.text),
                     );
                     ui.separator();
+                    ui.label(RichText::new(tab_summary).size(12.0).color(t.text_weak));
                     ui.label(
-                        RichText::new(ai_panel::enabled_summary(&ai.cfg))
-                            .size(12.0)
-                            .color(t.text_weak),
+                        RichText::new(format!("模型来源：{}", ai.cfg.mode_label()))
+                            .size(11.5)
+                            .color(t.accent),
                     );
                     if ai.enabled {
                         ui.label(RichText::new("● AI 已开启").size(11.0).color(t.success));
                     } else {
                         ui.label(
-                            RichText::new("○ AI 当前关闭（在播放器「AI 助手」内开启）")
+                            RichText::new("○ AI 关闭（播放器内开启）")
                                 .size(11.0)
                                 .color(t.text_weak),
                         );
                     }
                 });
-                widgets::hint(
-                    ui,
-                    &t,
-                    "本页只配置 AI 模型：Provider、接口地址、模型名、API Key、本地模型与推理参数。\nAI 总开关、字幕生成语言 / 翻译语言、ffmpeg、隐私确认与播放期开关，请在播放器「AI 助手」中设置。",
-                );
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.checkbox(
-                        &mut ai.remember_api_keys,
-                        "保存 API Key 到本机（明文，AI配置.json）",
-                    );
+                if !tab_enabled {
                     widgets::hint(
                         ui,
                         &t,
-                        "默认不勾选：API Key 只保存在本次运行内存，不写日志/不落盘；勾选后明文写入本机文件，请只在个人电脑使用。",
+                        &format!(
+                            "当前 AI 模式未勾选{}：此 Tab 的配置可编辑/保存，但实际调用不会使用，直到在顶部第一行勾选{}。",
+                            if tab_is_api { "「API」" } else { "「本地」" },
+                            if tab_is_api { " API" } else { "本地" }
+                        ),
                     );
-                });
+                }
+                if tab_is_api {
+                    ui.add_space(2.0);
+                    widgets::hint(
+                        ui,
+                        &t,
+                        "在线 API：OpenAI 兼容服务（DeepSeek / OpenAI / Qwen / Ollama / vLLM…），填写 Base URL、模型名、API Key。",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.checkbox(
+                            &mut ai.remember_api_keys,
+                            "保存 API Key 到本机（明文，AI配置.json）",
+                        );
+                        widgets::hint(
+                            ui,
+                            &t,
+                            "默认不勾选：API Key 仅本次运行内存，不写日志/不落盘；勾选后明文写入本机文件，请只在个人电脑使用。",
+                        );
+                    });
+                } else {
+                    ui.add_space(2.0);
+                    widgets::hint(
+                        ui,
+                        &t,
+                        "本地模型（不联网、不上传字幕文本）：本地 LLM（llama-server / vLLM 的 OpenAI 兼容端点）与本地 Whisper（whisper-cli + ggml 模型）。\n右上「重新探测本地模型」可自动填数据目录/工具/whisper 下的 whisper-cli 与 ggml 模型。",
+                    );
+                }
                 if !ai.config_msg.is_empty() {
                     ui.add_space(2.0);
                     ui.label(
@@ -112,12 +248,24 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             });
             ui.add_space(8.0);
 
-            // ── Provider 列表
-            widgets::section_title(ui, &t, "Provider 配置");
+            // ── Provider 列表（仅当前 Tab：本地 或 API）
+            widgets::section_title(
+                ui,
+                &t,
+                if tab_is_api {
+                    "API Provider 配置"
+                } else {
+                    "本地 AI Provider 配置"
+                },
+            );
             widgets::hint(
                 ui,
                 &t,
-                "远端 OpenAI 兼容：DeepSeek / OpenAI / Qwen / Ollama / vLLM 等（填 Base URL + 模型 + API Key）。\n本地 LLM：llama-server / vLLM 的 OpenAI 兼容地址（无需 Key）。本地 Whisper：whisper-cli + ggml 模型。\n优先级数字越小越优先；取消勾选 = 停用，不进入候选/回退链。字幕翻译/摘要用 LLM，语音转写用 Whisper 或支持的远端。",
+                if tab_is_api {
+                    "远端 OpenAI 兼容：DeepSeek / OpenAI / Qwen / Ollama / vLLM 等（填 Base URL + 模型 + API Key）。\n优先级数字越小越优先；取消勾选 = 停用，不进入候选/回退链。字幕翻译/摘要优先用 LLM。"
+                } else {
+                    "本地 LLM：llama-server / vLLM 的 OpenAI 兼容地址（无需 Key）。本地 Whisper：whisper-cli + ggml 模型。\n优先级数字越小越优先；取消勾选 = 停用，不进入候选/回退链。语音转写用 Whisper。"
+                },
             );
             ui.add_space(4.0);
 
@@ -125,8 +273,32 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             let mut move_up: Option<usize> = None;
             let mut move_down: Option<usize> = None;
             let mut remove_idx: Option<usize> = None;
-            let count = ai.cfg.providers.len();
+            let total_count = ai.cfg.providers.len();
+            let tab_indices: Vec<usize> = ai
+                .cfg
+                .providers
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.kind.is_remote() == tab_is_api)
+                .map(|(i, _)| i)
+                .collect();
+            let group_count = tab_indices.len();
+            if group_count == 0 {
+                widgets::hint(
+                    ui,
+                    &t,
+                    if tab_is_api {
+                        "当前还没有 API Provider，点击下方「＋ 远端 OpenAI 兼容」添加。"
+                    } else {
+                        "当前还没有本地 AI Provider，点击下方「＋ 本地 LLM」或「＋ 本地 Whisper」添加。"
+                    },
+                );
+            }
             for (idx, provider) in ai.cfg.providers.iter_mut().enumerate() {
+                if provider.kind.is_remote() != tab_is_api {
+                    continue;
+                }
+                let pos = tab_indices.iter().position(|&x| x == idx).unwrap_or(0);
                 egui::Frame::NONE
                     .fill(t.card)
                     .stroke(egui::Stroke::new(1.0, t.border))
@@ -161,7 +333,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 |ui| {
                                     if ui
                                         .add_enabled(
-                                            count > 1,
+                                            total_count > 1,
                                             egui::Button::new("🗑").small(),
                                         )
                                         .on_hover_text("删除该 Provider（至少保留一个）")
@@ -171,7 +343,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                     }
                                     if ui
                                         .add_enabled(
-                                            idx + 1 < count,
+                                            pos + 1 < group_count,
                                             egui::Button::new("↓").small(),
                                         )
                                         .on_hover_text("降低优先级")
@@ -180,7 +352,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                         move_down = Some(idx);
                                     }
                                     if ui
-                                        .add_enabled(idx > 0, egui::Button::new("↑").small())
+                                        .add_enabled(pos > 0, egui::Button::new("↑").small())
                                         .on_hover_text("提高优先级")
                                         .clicked()
                                     {
@@ -399,23 +571,26 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     );
                 }
             } else if let Some(idx) = move_up {
-                ai_panel::move_provider(&mut ai.cfg.providers, idx, true);
-                ai.config_msg = "已调整 Provider 优先级；点击「保存配置」后生效".into();
+                move_provider_within_group(&mut ai.cfg.providers, idx, true);
+                ai.config_msg = "已调整同组 Provider 优先级；点击「保存配置」后生效".into();
             } else if let Some(idx) = move_down {
-                ai_panel::move_provider(&mut ai.cfg.providers, idx, false);
-                ai.config_msg = "已调整 Provider 优先级；点击「保存配置」后生效".into();
+                move_provider_within_group(&mut ai.cfg.providers, idx, false);
+                ai.config_msg = "已调整同组 Provider 优先级；点击「保存配置」后生效".into();
             }
 
             let mut add_kind: Option<ProviderKind> = None;
             ui.horizontal_wrapped(|ui| {
-                if widgets::secondary_button(ui, &t, "＋ 远端 OpenAI 兼容").clicked() {
-                    add_kind = Some(ProviderKind::RemoteOpenAi);
-                }
-                if widgets::secondary_button(ui, &t, "＋ 本地 LLM").clicked() {
-                    add_kind = Some(ProviderKind::LocalLlm);
-                }
-                if widgets::secondary_button(ui, &t, "＋ 本地 Whisper").clicked() {
-                    add_kind = Some(ProviderKind::LocalWhisper);
+                if tab_is_api {
+                    if widgets::secondary_button(ui, &t, "＋ 远端 OpenAI 兼容").clicked() {
+                        add_kind = Some(ProviderKind::RemoteOpenAi);
+                    }
+                } else {
+                    if widgets::secondary_button(ui, &t, "＋ 本地 LLM").clicked() {
+                        add_kind = Some(ProviderKind::LocalLlm);
+                    }
+                    if widgets::secondary_button(ui, &t, "＋ 本地 Whisper").clicked() {
+                        add_kind = Some(ProviderKind::LocalWhisper);
+                    }
                 }
             });
             if let Some(kind) = add_kind {
@@ -442,7 +617,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             widgets::hint(
                 ui,
                 &t,
-                "提示：AI 生成字幕/翻译在播放器里操作（打开视频 → 右侧 AI 助手）；本页只负责配置。\n修改 API Key/Provider 后如正在播放，建议保存后重新打开播放器或重试任务以使用新配置。",
+                "提示：AI 生成字幕/翻译在播放器里操作（打开视频 → 右侧 AI 助手）；本页只负责模型配置。\n上方 AI 模式决定实际调用哪些模型（本地 / API / 本地优先+API补充）；下方 Tab 仅切换配置视图。修改后如正在播放，建议保存后重新打开播放器或重试任务。",
             );
         });
 
@@ -535,4 +710,36 @@ fn new_provider(kind: ProviderKind, providers: &[ProviderConfig]) -> ProviderCon
         cli_path,
         threads,
     }
+}
+
+/// 在同组（本地组 / API 组）内上移/下移一个 Provider；不跨组，并重排优先级。
+/// `original_idx` 是 `providers` 完整列表中的下标。
+fn move_provider_within_group(providers: &mut Vec<ProviderConfig>, original_idx: usize, up: bool) -> bool {
+    if original_idx >= providers.len() {
+        return false;
+    }
+    let is_remote = providers[original_idx].kind.is_remote();
+    let group: Vec<usize> = providers
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.kind.is_remote() == is_remote)
+        .map(|(i, _)| i)
+        .collect();
+    let Some(pos) = group.iter().position(|&i| i == original_idx) else {
+        return false;
+    };
+    let target_pos = if up {
+        pos.checked_sub(1)
+    } else if pos + 1 < group.len() {
+        Some(pos + 1)
+    } else {
+        None
+    };
+    let Some(target_pos) = target_pos else {
+        return false;
+    };
+    let other = group[target_pos];
+    providers.swap(original_idx, other);
+    ai_panel::renumber_priorities(providers);
+    true
 }

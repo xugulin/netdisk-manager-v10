@@ -422,30 +422,104 @@ impl ProviderConfig {
 }
 
 /// AI 全局配置。
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+///
+/// 模型来源为多选模式（`use_local` / `use_api`）：
+/// - 仅本地：`use_local=true, use_api=false`；
+/// - 仅 API：`use_local=false, use_api=true`；
+/// - 同时勾选：本地优先，全部本地候选失败后再用 API 补充（不受全局 priority 跨组影响）。
+///
+/// 兼容旧字段 `offline_only`：`offline_only=true` 时远端仍被排除（等效于禁用 API）。
+/// 新代码应使用 [`AiConfig::mode_local`] / [`AiConfig::mode_api`] / [`AiConfig::set_mode`]。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AiConfig {
     pub providers: Vec<ProviderConfig>,
     /// 离线优先（true=只用本地 Provider，不自动走远端；远端即使 enabled 也不会被选中）。
     pub offline_only: bool,
     /// 播放期间是否允许 AI 重任务（false=默认只在暂停/空闲跑；紧急任务可单独放行）。
     pub allow_during_playback: bool,
+    /// 模型来源多选：本地模型（默认开）。
+    pub use_local: bool,
+    /// 模型来源多选：在线 API 模型（默认开；旧配置由 offline_only 兼容收敛）。
+    pub use_api: bool,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            providers: Vec::new(),
+            offline_only: true,
+            allow_during_playback: false,
+            use_local: true,
+            use_api: true,
+        }
+    }
 }
 
 impl AiConfig {
+    /// 模型来源：本地模型是否选中。
+    pub fn mode_local(&self) -> bool {
+        self.use_local
+    }
+
+    /// 模型来源：在线 API 是否选中（兼容旧 offline_only：开启时强制排除远端）。
+    pub fn mode_api(&self) -> bool {
+        self.use_api && !self.offline_only
+    }
+
+    /// 模型来源的当前模式标签。
+    pub fn mode_label(&self) -> &'static str {
+        match (self.mode_local(), self.mode_api()) {
+            (true, true) => "本地优先 + API 补充",
+            (true, false) => "仅本地模型",
+            (false, true) => "仅在线 API 模型",
+            (false, false) => "未选择模型来源",
+        }
+    }
+
+    /// 设置模型来源多选（至少保留一项；两项都 false 时回落为仅本地）。
+    /// 同时维护 offline_only：有 API 时为 false，仅本地时为 true。
+    pub fn set_mode(&mut self, local: bool, api: bool) {
+        let local = local || !api;
+        self.use_local = local;
+        self.use_api = api;
+        self.offline_only = !api;
+    }
+
+    /// 规范化模式字段（载入旧配置 / 保存前调用）：
+    /// - `offline_only=true` 的旧配置 → 仅本地；
+    /// - 至少保留一项（都未选时回落为仅本地）；
+    /// - `use_api` 与 `offline_only` 同步为规范值。
+    pub fn normalize_mode(&mut self) {
+        let api = self.use_api && !self.offline_only;
+        let local = self.use_local || !api;
+        self.set_mode(local, api);
+    }
+
+    /// 某个 Provider 是否属于当前模型来源模式且已启用。
+    pub fn provider_allowed(&self, p: &ProviderConfig) -> bool {
+        p.enabled && if p.kind.is_local() { self.mode_local() } else { self.mode_api() }
+    }
+
+    /// 候选排序键：本地组在前（0），在线 API 组在后（1）；组内按 priority 升序。
+    /// 这样「本地 + API」同时勾选时始终本地优先、API 补充。
+    pub fn candidate_order_key(p: &ProviderConfig) -> (u8, u8) {
+        (if p.kind.is_remote() { 1 } else { 0 }, p.priority)
+    }
+
     /// 已启用的 Provider。
     pub fn enabled_providers(&self) -> impl Iterator<Item = &ProviderConfig> {
         self.providers.iter().filter(|p| p.enabled)
     }
 
-    /// 按优先级升序（相同优先级保持配置顺序）的候选配置，已应用 `enabled`/`offline_only` 过滤。
+    /// 候选配置：应用 `enabled` / 模型来源模式过滤；本地组优先，组内按 priority 升序。
     pub fn sorted_candidates(&self) -> Vec<&ProviderConfig> {
         let mut list: Vec<&ProviderConfig> = self
             .providers
             .iter()
-            .filter(|p| p.enabled)
-            .filter(|p| !(self.offline_only && p.kind.is_remote()))
+            .filter(|p| self.provider_allowed(p))
             .collect();
-        list.sort_by_key(|p| p.priority);
+        list.sort_by_key(|p| Self::candidate_order_key(p));
         list
     }
 
@@ -627,12 +701,18 @@ async fn local_whisper_health(_cfg: &ProviderConfig) -> bool {
 }
 
 /// 按优先级选择指定类型中可用的 Provider（T18 契约）：
-/// `enabled` 过滤 → `offline_only` 过滤远端 → `priority` 升序（相同优先级取配置中靠前者）。
+/// `enabled` 过滤 → 模型来源模式过滤（本地 / API）→ `priority` 升序（相同优先级取配置中靠前者）。
 pub fn select_provider(cfg: &AiConfig, kind: ProviderKind) -> Option<&ProviderConfig> {
     cfg.providers
         .iter()
         .filter(|p| p.enabled && p.kind == kind)
-        .filter(|p| !(cfg.offline_only && p.kind.is_remote()))
+        .filter(|p| {
+            if p.kind.is_local() {
+                cfg.mode_local()
+            } else {
+                cfg.mode_api()
+            }
+        })
         .min_by_key(|p| p.priority)
 }
 

@@ -477,6 +477,9 @@ P3 摘要新增 14 项：窗口切分/条数上限、5–10 分钟 clamp、JSON 
   **该页只做 AI 模型相关设置**：Provider 卡片（远端 OpenAI 兼容 / 本地 LLM / 本地 Whisper；启用/优先级/删除/新增）、
   Base URL/模型/API Key/超时/重试/分批/线程/本地模型路径、API Key 保存方式。
   AI 总开关、字幕生成/翻译语言、ffmpeg、隐私确认、离线优先/播放期开关仍留在播放器「AI 助手」面板（两处共用状态，本页保存会保留这些内存值）。
+- **AI 模式多选 + 两个配置 Tab**：第一行 `AI 模式` 多选 `本地` / `API`（仅本地 / 仅 API / 本地优先+API补充），
+  第一行下面横向 Tab：`💻 本地 AI 配置` / `🌐 API 配置`。wp-ai 的 `AiConfig` 新增 `use_local` / `use_api`，
+  候选按「本地组优先 → API 组」排序；`offline_only` 作为旧字段继续兼容并在载入/保存时规范化。
 - 与播放器 AI 面板共用 `app.player.ai`；配置页修改后播放器立即可用（反之亦然）。
 - 持久化：`<数据目录>/AI配置.json`（`wp_core::paths::atomic_write`）；启动时 `load_saved` 后再
   `autodetect_tools` 补空字段。`ProviderConfig.api_key` 仍 `skip_serializing`；只有勾选

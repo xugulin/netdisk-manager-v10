@@ -398,30 +398,29 @@ mod local_llm_tests {
     }
 
     #[tokio::test]
-    async fn fallback_uses_local_llm_when_remote_fails() {
-        let server =
-            MockServer::scripted(vec![TestResponse::ok_json(openai_response("0|本地兜底"))]).await;
+    async fn both_mode_prefers_local_then_api_fallback() {
+        // 新模式：本地 + API 同时勾选时，本地优先；本地全部失败才用 API 补充。
+        let local = Arc::new(
+            MockProvider::new("local-down")
+                .with_kind(ProviderKind::LocalLlm)
+                .always_fail(),
+        );
+        let remote = Arc::new(
+            MockProvider::new("remote-up")
+                .with_kind(ProviderKind::RemoteOpenAi)
+                .with_translations(vec!["API兜底".into()]),
+        );
         let ai = ai_config(
             vec![
-                provider_cfg("remote-down", ProviderKind::RemoteOpenAi, true, 1),
-                provider_cfg("local-llm-test", ProviderKind::LocalLlm, true, 10),
+                provider_cfg("remote-up", ProviderKind::RemoteOpenAi, true, 1),
+                provider_cfg("local-down", ProviderKind::LocalLlm, true, 10),
             ],
             false,
             false,
         );
         let mut registry = crate::provider::ProviderRegistry::from_config(&ai);
-        let remote = Arc::new(
-            MockProvider::new("remote-down")
-                .with_kind(ProviderKind::RemoteOpenAi)
-                .always_fail(),
-        );
         registry.register(remote.clone());
-        let mut local_cfg_value = ai.providers[1].clone();
-        local_cfg_value.base_url = server.url();
-        local_cfg_value.model = "qwen2.5-7b-instruct".into();
-        registry.register(Arc::new(
-            LocalLlmProvider::new(local_cfg_value).expect("构造本地 LLM Provider"),
-        ));
+        registry.register(local.clone());
 
         let (translations, provider_id) = translate_with_fallback(
             &registry,
@@ -430,9 +429,48 @@ mod local_llm_tests {
             &TranslateOptions::default(),
         )
         .await
-        .expect("远端失败后本地应兜底");
-        assert_eq!(provider_id, "local-llm-test");
-        assert_eq!(translations, vec!["本地兜底".to_string()]);
+        .expect("本地失败后 API 应补充");
+        assert_eq!(provider_id, "remote-up");
+        assert_eq!(translations, vec!["API兜底".to_string()]);
+        assert_eq!(local.translate_calls(), 1, "本地应先尝试");
+        assert_eq!(remote.translate_calls(), 1, "本地失败后再走 API");
+    }
+
+    #[tokio::test]
+    async fn api_only_mode_does_not_call_local() {
+        let local = Arc::new(
+            MockProvider::new("local-up")
+                .with_kind(ProviderKind::LocalLlm)
+                .with_translations(vec!["本地译文".into()]),
+        );
+        let remote = Arc::new(
+            MockProvider::new("remote-up")
+                .with_kind(ProviderKind::RemoteOpenAi)
+                .with_translations(vec!["API译文".into()]),
+        );
+        let mut ai = ai_config(
+            vec![
+                provider_cfg("remote-up", ProviderKind::RemoteOpenAi, true, 50),
+                provider_cfg("local-up", ProviderKind::LocalLlm, true, 1),
+            ],
+            false,
+            false,
+        );
+        ai.set_mode(false, true); // 仅 API
+        let mut registry = crate::provider::ProviderRegistry::from_config(&ai);
+        registry.register(remote.clone());
+        registry.register(local.clone());
+        let (translations, provider_id) = translate_with_fallback(
+            &registry,
+            AiTaskKind::TranslateSubtitles,
+            &[cue(0, 1000, "Hi")],
+            &TranslateOptions::default(),
+        )
+        .await
+        .expect("仅 API 时应直接使用远端");
+        assert_eq!(provider_id, "remote-up");
+        assert_eq!(translations, vec!["API译文".to_string()]);
+        assert_eq!(local.translate_calls(), 0);
         assert_eq!(remote.translate_calls(), 1);
     }
 }
