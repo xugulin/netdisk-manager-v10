@@ -440,6 +440,7 @@ pub fn default_ai_config() -> AiConfig {
 }
 
 /// Provider 类型 → 中文标签（保留 `_` 兜底以兼容 wp-ai 后续新增类型）。
+#[allow(dead_code)]
 pub fn kind_label(kind: &ProviderKind) -> &'static str {
     match kind {
         ProviderKind::RemoteOpenAi => "远端 OpenAI 兼容",
@@ -451,6 +452,7 @@ pub fn kind_label(kind: &ProviderKind) -> &'static str {
 
 /// 优先级上移/下移：交换列表位置后重排优先级数值（10/20/30…，越小越优先）。
 /// 返回是否发生移动（越界不移动）。
+#[allow(dead_code)]
 pub fn move_provider(providers: &mut [ProviderConfig], index: usize, up: bool) -> bool {
     if index >= providers.len() {
         return false;
@@ -778,133 +780,15 @@ pub fn show(player: &mut PlayerUi, t: &Theme, ui: &mut Ui, actions: &mut Vec<Pla
         "播放期间允许 AI 重任务（默认关，保护 4K 解码）",
     );
 
-    // ── Provider 列表 ──
+    // ── Provider / API Key / 本地模型配置已移至左侧「🤖 AI」配置页 ──
+    // 播放器右侧 AI 面板只保留使用入口（总开关、生成字幕、翻译、隐私确认、播放期开关），
+    // 不再显示图3中的 Provider 清单/内联字段。
     ui.add_space(6.0);
-    ui.label(RichText::new("Provider").size(13.0).strong().color(t.text));
-    let mut move_up: Option<usize> = None;
-    let mut move_down: Option<usize> = None;
-    let count = player.ai.cfg.providers.len();
-    for (idx, provider) in player.ai.cfg.providers.iter_mut().enumerate() {
-        egui::Frame::NONE
-            .fill(t.card)
-            .stroke(egui::Stroke::new(1.0, t.border))
-            .corner_radius(crate::theme::radius(6))
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut provider.enabled, "");
-                    ui.label(RichText::new(&provider.id).size(12.5).strong().color(
-                        if provider.enabled {
-                            t.text
-                        } else {
-                            t.text_weak
-                        },
-                    ));
-                    ui.label(
-                        RichText::new(kind_label(&provider.kind))
-                            .size(11.0)
-                            .color(t.text_weak),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(idx + 1 < count, egui::Button::new("↓").small())
-                            .on_hover_text("降低优先级")
-                            .clicked()
-                        {
-                            move_down = Some(idx);
-                        }
-                        if ui
-                            .add_enabled(idx > 0, egui::Button::new("↑").small())
-                            .on_hover_text("提高优先级")
-                            .clicked()
-                        {
-                            move_up = Some(idx);
-                        }
-                        ui.label(
-                            RichText::new(format!("#{}", provider.priority))
-                                .size(10.5)
-                                .color(t.text_weak),
-                        );
-                    });
-                });
-                // 远端 Provider 才需要 base_url / model / api_key
-                if provider.kind == wp_ai::ProviderKind::RemoteOpenAi {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Base URL").size(11.0).color(t.text_weak));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut provider.base_url)
-                                .desired_width(190.0)
-                                .hint_text("https://api.openai.com/v1"),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("模型").size(11.0).color(t.text_weak));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut provider.model)
-                                .desired_width(130.0)
-                                .hint_text("gpt-4o-mini"),
-                        );
-                        ui.label(RichText::new("API Key").size(11.0).color(t.text_weak));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut provider.api_key)
-                                .password(true)
-                                .desired_width(120.0)
-                                .hint_text("仅内存；AI 页可记住"),
-                        );
-                    });
-                } else if provider.kind == wp_ai::ProviderKind::LocalWhisper {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("whisper-cli").size(11.0).color(t.text_weak));
-                        let mut cli = provider.cli_path.clone().unwrap_or_default();
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut cli)
-                                    .desired_width(210.0)
-                                    .hint_text("whisper-cli.exe 路径（或 PATH）"),
-                            )
-                            .changed()
-                        {
-                            provider.cli_path = Some(cli);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("ggml 模型").size(11.0).color(t.text_weak));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut provider.model)
-                                .desired_width(210.0)
-                                .hint_text("ggml-base.bin 等模型路径"),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("线程数").size(11.0).color(t.text_weak));
-                        ui.add(egui::DragValue::new(&mut provider.threads).range(0..=64));
-                        widgets::hint(ui, t, "0 = whisper 默认；建议 = 逻辑核数");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("超时(秒)").size(11.0).color(t.text_weak));
-                        ui.add(
-                            egui::DragValue::new(&mut provider.timeout_secs)
-                                .range(30..=14400)
-                                .speed(10),
-                        );
-                        widgets::hint(ui, t, "整片转写默认 3600s；超时会终止 whisper-cli");
-                    });
-                } else {
-                    ui.label(
-                        RichText::new(format!("模型：{}", provider.model))
-                            .size(11.0)
-                            .color(t.text_weak),
-                    );
-                }
-            });
-        ui.add_space(4.0);
-    }
-    // 优先队列重排（在遍历结束后应用，避免遍历中改 Vec）
-    if let Some(idx) = move_up {
-        move_provider(&mut player.ai.cfg.providers, idx, true);
-    } else if let Some(idx) = move_down {
-        move_provider(&mut player.ai.cfg.providers, idx, false);
-    }
+    widgets::hint(
+        ui,
+        t,
+        "Provider / API Key / 本地模型 / 模型商店 的配置已移至左侧「🤖 AI」配置页；本面板只负责使用（启用 AI、生成字幕、翻译）。",
+    );
 
     // ── 状态占位 ──
     ui.add_space(4.0);

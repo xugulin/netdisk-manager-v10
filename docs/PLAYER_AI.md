@@ -488,6 +488,10 @@ P3 摘要新增 14 项：窗口切分/条数上限、5–10 分钟 clamp、JSON 
   `ProviderConfig` 新增 `display_name`（旧配置为空时按 base_url/id 推导）。
 - 后续修正：API 页移除概览卡片；**API 模型改为单选**（radio）；添加上限与 DSH 的第三方模型提供商列表完全一致（44 家 pi-ai 厂商，
   见 `docs/AI配置页.md`）；本地模型商店新增第 7 列「选用」单选已安装模型；API Key 保存选项移入添加/编辑弹窗。
+- 播放页 AI 面板（2026-12-25）：移除 Provider 配置清单/内联字段（remote-openai、local-llm、local-whisper 等卡片）；
+  播放器面板只保留 AI 总开关、生成字幕、翻译、隐私与播放期开关等**使用入口**，配置统一在左侧「🤖 AI」页。
+  同时播放页空态去掉了重复的“打开本地文件/播放网盘选中文件/播放演示视频”行；副字幕改为显示在主字幕**下方**。
+  详见 `docs/播放页修复-空态按钮-副字幕顺序-AI面板.md`。
 - 与播放器 AI 面板共用 `app.player.ai`；配置页修改后播放器立即可用（反之亦然）。
 - 持久化：`<数据目录>/AI配置.json`（`wp_core::paths::atomic_write`）；启动时 `load_saved` 后再
   `autodetect_tools` 补空字段。`ProviderConfig.api_key` 仍 `skip_serializing`；只有勾选

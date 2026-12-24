@@ -1122,8 +1122,20 @@ impl App {
             app.toasts.clear();
         } else if app.page == Page::Player {
             // 播放器页：`--page player` 时自动用演示引擎打开演示媒体（截图回归/验收用）
-            app.open_player_demo();
-            app.toasts.clear();
+            // WP_PLAYER_EMPTY=1 时跳过自动演示媒体，用于截空态（验证已去掉重复按钮行）。
+            if std::env::var("WP_PLAYER_EMPTY").is_err() {
+                app.open_player_demo();
+                app.toasts.clear();
+                // 截图/验收：WP_PLAYER_SECONDARY=1 时启用副字幕占位，用于验证“副字幕在主字幕下方”。
+                if std::env::var("WP_PLAYER_SECONDARY").is_ok() {
+                    app.player.subtitle.secondary_visible = true;
+                    app.player.subtitle.secondary_cue =
+                        Some("AI 译文副字幕（应显示在主字幕下方）".into());
+                }
+                if std::env::var("WP_PLAYER_AI_ENABLED").is_ok() {
+                    app.player.ai.set_enabled(true);
+                }
+            }
         }
         // 验收钩子：WP_DEMO_HLS_HINT=1 → 注入「HLS 直连 + 连续缓冲 9s」状态，截图验证带宽不足提示
         if cfg!(feature = "acceptance")

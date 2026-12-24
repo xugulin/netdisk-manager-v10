@@ -393,12 +393,31 @@ fn paint_subtitle(painter: &Painter, rect: Rect, player: &PlayerUi, t: &Theme) {
     let y = rect.bottom() - rect.height() * sub.margin_ratio.clamp(0.0, 0.4);
     let pos = Pos2::new(rect.center().x, y);
 
+    // 副字幕（双语/AI 译文轨）放在主字幕【下方】：主字幕上移一行，副字幕基线仍贴近底部 margin。
+    // 与 wp-subtitle 的默认 BilingualLayout::TranslatedBelow（原文在上、译文在下）保持一致。
+    let secondary_text = if sub.secondary_visible {
+        match &sub.secondary_cue {
+            Some(text) => Some(text.clone()),
+            None if is_mock => Some(
+                "AI translated subtitle preview · 演示副字幕（双语布局占位）".to_string(),
+            ),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let primary_pos = if secondary_text.is_some() {
+        pos + Vec2::new(0.0, -(secondary_base * 1.12 + 2.0))
+    } else {
+        pos
+    };
+
     let color = sub.color();
     // 描边：先画深色偏移副本
     let outline = SubtitleOutline::from(sub.outline);
     for &(dx, dy) in &outline.offsets {
         painter.text(
-            pos + Vec2::new(dx, dy),
+            primary_pos + Vec2::new(dx, dy),
             Align2::CENTER_BOTTOM,
             &text,
             FontId::new(primary_base, primary_family.clone()),
@@ -406,41 +425,32 @@ fn paint_subtitle(painter: &Painter, rect: Rect, player: &PlayerUi, t: &Theme) {
         );
     }
     painter.text(
-        pos,
+        primary_pos,
         Align2::CENTER_BOTTOM,
         &text,
         FontId::new(primary_base, primary_family.clone()),
         color,
     );
 
-    // 副字幕（双语/AI 译文轨）：主字幕上方一行，使用独立的字体与字号。
-    if sub.secondary_visible {
-        if let Some(sec) = match &sub.secondary_cue {
-            Some(text) => Some(text.clone()),
-            None if is_mock => {
-                Some("AI translated subtitle preview · 演示副字幕（双语布局占位）".to_string())
-            }
-            None => None,
-        } {
-            let sec_pos = pos + Vec2::new(0.0, -(primary_base * 1.12 + 1.0));
-            // 副字幕也加轻描边，避免浅色译文在亮画面上看不清。
-            for &(dx, dy) in &outline.offsets {
-                painter.text(
-                    sec_pos + Vec2::new(dx * 0.75, dy * 0.75),
-                    Align2::CENTER_BOTTOM,
-                    &sec,
-                    FontId::new(secondary_base, secondary_family.clone()),
-                    Color32::from_black_alpha(200),
-                );
-            }
+    // 副字幕（双语/AI 译文轨）：主字幕下方一行（基线贴近底部 margin），独立字体与字号。
+    if let Some(sec) = secondary_text {
+        // 副字幕也加轻描边，避免浅色译文在亮画面上看不清。
+        for &(dx, dy) in &outline.offsets {
             painter.text(
-                sec_pos,
+                pos + Vec2::new(dx * 0.75, dy * 0.75),
                 Align2::CENTER_BOTTOM,
-                sec,
+                &sec,
                 FontId::new(secondary_base, secondary_family.clone()),
-                t.accent,
+                Color32::from_black_alpha(200),
             );
         }
+        painter.text(
+            pos,
+            Align2::CENTER_BOTTOM,
+            sec,
+            FontId::new(secondary_base, secondary_family.clone()),
+            t.accent,
+        );
     }
 }
 

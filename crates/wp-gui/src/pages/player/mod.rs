@@ -4421,7 +4421,7 @@ fn show_empty_state(
     player: &PlayerUi,
     ui: &mut Ui,
     t: &Theme,
-    actions: &mut Vec<PlayerAction>,
+    _actions: &mut Vec<PlayerAction>,
 ) {
     let height = ui.available_height().max(320.0);
     ui.allocate_ui_with_layout(
@@ -4486,19 +4486,9 @@ fn show_empty_state(
                 )
                 .on_hover_text(err);
             }
+            // 空态不再重复放「打开本地文件 / 播放网盘选中文件 / 播放演示视频」按钮行：
+            // 顶栏已提供这些入口，避免与播放器顶部操作区重复。
             ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                if widgets::primary_button(ui, t, "📂 打开本地文件").clicked() {
-                    actions.push(PlayerAction::OpenLocalFile);
-                }
-                if widgets::secondary_button(ui, t, "▶ 播放网盘选中文件").clicked() {
-                    actions.push(PlayerAction::OpenSelectedRemote);
-                }
-                if widgets::secondary_button(ui, t, "🎬 播放演示视频").clicked() {
-                    actions.push(PlayerAction::OpenDemo);
-                }
-            });
-            ui.add_space(14.0);
             if player.real_engine_available() {
                 widgets::hint(ui, t, "当前引擎：libmpv（真实解码/渲染已就绪）");
             } else if player.mock_fallback_allowed {
