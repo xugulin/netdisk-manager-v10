@@ -256,7 +256,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .cloned();
     let has_selection = !selected_paths.is_empty();
     let single = selected_paths.len() == 1;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if widgets::primary_button(ui, &t, "⬆ 上传").clicked() {
             actions.push(Action::OpenUploadPicker);
         }
@@ -354,37 +354,44 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             }
         });
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(acc) = app.slot_by_id(&drive_id).and_then(|sl| sl.account.as_ref()) {
-                if let Some(q) = acc.quota {
-                    ui.label(RichText::new(q.summary()).size(11.0).color(t.text_weak));
-                }
-                let name = if acc.vip.is_empty() {
-                    acc.display_name.clone()
-                } else {
-                    format!("{} · {}", acc.display_name, acc.vip)
-                };
-                ui.label(
-                    RichText::new(crate::widgets::ellipsis(&name, 24))
-                        .size(12.0)
-                        .color(t.text_weak),
-                );
-            }
-            let (status_text, color) = match &status {
-                AccountStatus::LoggedIn => ("🟢 已登录", t.success),
-                AccountStatus::ReadOnly(_) => ("🟠 已登录（只读）", t.warning),
-                AccountStatus::LoggedOut => ("🟡 未登录", t.warning),
-                AccountStatus::Checking => ("⏳ 检查中", t.warning),
-                AccountStatus::Failed(e) => (e.as_str(), t.error),
-                AccountStatus::Unknown => ("⚪ 未检查", t.text_weak),
-            };
-            ui.label(
-                RichText::new(crate::widgets::ellipsis(status_text, 50))
-                    .size(12.0)
-                    .color(color),
-            );
-        });
     });
+    ui.add_space(2.0);
+    // 账号/容量信息独立一行（固定在工具栏下方右侧）。用固定高度 allocate，
+    // 不能直接 with_layout(right_to_left)：在纵向布局里它会占满剩余高度并把内容垂直居中到页面中部。
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 20.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+    if let Some(acc) = app.slot_by_id(&drive_id).and_then(|sl| sl.account.as_ref()) {
+        if let Some(q) = acc.quota {
+            ui.label(RichText::new(q.summary()).size(11.0).color(t.text_weak));
+        }
+        let name = if acc.vip.is_empty() {
+            acc.display_name.clone()
+        } else {
+            format!("{} · {}", acc.display_name, acc.vip)
+        };
+        ui.label(
+            RichText::new(crate::widgets::ellipsis(&name, 24))
+                .size(12.0)
+                .color(t.text_weak),
+        );
+    }
+    let (status_text, color) = match &status {
+        AccountStatus::LoggedIn => ("🟢 已登录", t.success),
+        AccountStatus::ReadOnly(_) => ("🟠 已登录（只读）", t.warning),
+        AccountStatus::LoggedOut => ("🟡 未登录", t.warning),
+        AccountStatus::Checking => ("⏳ 检查中", t.warning),
+        AccountStatus::Failed(e) => (e.as_str(), t.error),
+        AccountStatus::Unknown => ("⚪ 未检查", t.text_weak),
+    };
+    ui.label(
+        RichText::new(crate::widgets::ellipsis(status_text, 50))
+            .size(12.0)
+            .color(color),
+    );
+        },
+    );
     ui.add_space(4.0);
 
     // ── 文件表格 ─────────────────────────────────────────────

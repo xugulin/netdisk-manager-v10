@@ -3307,14 +3307,17 @@ impl eframe::App for App {
 
         if !player_fullscreen {
             // ── 顶栏：网盘导航 + 账号区
+            // 宽屏单行；窄屏或实例较多时切换两行布局，避免与右侧账号/容量区重叠。
+            let topbar_need = 1500.0 + self.drives.len().saturating_sub(7) as f32 * 110.0;
+            let topbar_stacked = ctx.content_rect().width() < topbar_need;
             egui::Panel::top("topbar")
-                .exact_size(theme::size::TOPBAR_H)
+                .exact_size(if topbar_stacked { 88.0 } else { theme::size::TOPBAR_H })
                 .frame(
                     egui::Frame::NONE
                         .fill(self.theme.nav_bg)
                         .inner_margin(egui::Margin::symmetric(10, 6)),
                 )
-                .show(ui, |ui| self.topbar(ui));
+                .show(ui, |ui| self.topbar(ui, topbar_stacked));
 
             // ── 底栏：状态
             egui::Panel::bottom("statusbar")
@@ -3570,262 +3573,299 @@ impl App {
         }
     }
 
-    fn topbar(&mut self, ui: &mut egui::Ui) {
+    fn topbar_brand(&self, ui: &mut egui::Ui) {
         let t = self.theme;
-        ui.horizontal_centered(|ui| {
-            if let Some(logo) = &self.logo {
-                ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                    logo.id(),
-                    egui::vec2(24.0, 24.0),
-                )));
-            }
-            ui.label(
-                egui::RichText::new("网盘管理")
-                    .size(17.0)
-                    .strong()
-                    .color(t.accent),
-            );
-            ui.label(
-                egui::RichText::new(format!("v{}", wp_core::APP_VERSION))
-                    .size(11.0)
-                    .color(t.text_weak),
-            );
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
+        if let Some(logo) = &self.logo {
+            ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                logo.id(),
+                egui::vec2(24.0, 24.0),
+            )));
+        }
+        ui.label(
+            egui::RichText::new("网盘管理")
+                .size(17.0)
+                .strong()
+                .color(t.accent),
+        );
+        ui.label(
+            egui::RichText::new(format!("v{}", wp_core::APP_VERSION))
+                .size(11.0)
+                .color(t.text_weak),
+        );
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+    }
 
-            // 网盘实例切换（同一家网盘可有多个账号实例：百度网盘 / 百度小号 …）。
-            // 每个实例独立凭证目录，可同时登录；右键菜单提供登录/退出/刷新/再加账号等快捷操作。
-            let drives: Vec<(
-                usize,
-                String,
-                String,
-                DriveKind,
-                bool,
-                AccountStatus,
-                Option<(String, String)>,
-            )> = self
-                .drives
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    (
-                        i,
-                        s.id().to_string(),
-                        s.display().to_string(),
-                        s.kind(),
-                        s.drive.is_some(),
-                        s.status.clone(),
-                        s.account
-                            .as_ref()
-                            .map(|a| (a.display_name.clone(), a.user_name.clone())),
-                    )
-                })
-                .collect();
-            let mut action: Option<TopDriveAction> = None;
-            for (i, id, name, kind, available, status, account) in drives {
-                let selected = i == self.active;
-                let dot_color = match &status {
-                    AccountStatus::LoggedIn => t.success,
-                    AccountStatus::ReadOnly(_) => t.warning,
-                    AccountStatus::LoggedOut => t.warning,
-                    AccountStatus::Failed(_) => t.error,
-                    _ => t.text_weak,
-                };
-                let brand = egui::Color32::from_rgb(
-                    kind.brand_color()[0],
-                    kind.brand_color()[1],
-                    kind.brand_color()[2],
-                );
-                let text_color = if selected {
-                    if t.dark {
-                        egui::Color32::from_rgb(18, 18, 22)
-                    } else {
-                        egui::Color32::WHITE
-                    }
-                } else {
-                    t.text
-                };
-                let fill = if selected { brand } else { t.card };
-                let mut btn = egui::Button::new(
-                    egui::RichText::new(format!("{} {}", kind.icon(), name))
-                        .size(13.0)
-                        .color(text_color),
+    fn topbar_drives(&mut self, ui: &mut egui::Ui) {
+        let t = self.theme;
+        // 网盘实例切换（同一家网盘可有多个账号实例：百度网盘 / 百度小号 …）。
+        // 每个实例独立凭证目录，可同时登录；右键菜单提供登录/退出/刷新/再加账号等快捷操作。
+        let drives: Vec<(
+            usize,
+            String,
+            String,
+            DriveKind,
+            bool,
+            AccountStatus,
+            Option<(String, String)>,
+        )> = self
+            .drives
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                (
+                    i,
+                    s.id().to_string(),
+                    s.display().to_string(),
+                    s.kind(),
+                    s.drive.is_some(),
+                    s.status.clone(),
+                    s.account
+                        .as_ref()
+                        .map(|a| (a.display_name.clone(), a.user_name.clone())),
                 )
-                .fill(fill)
-                .corner_radius(theme::radius(14));
-                if !selected {
-                    btn = btn.stroke(egui::Stroke::new(1.0, t.border));
-                }
-                let resp = ui.add(btn);
-                // 状态点画在按钮左侧
-                let dot_center = resp.rect.left_top() + egui::vec2(9.0, resp.rect.height() / 2.0);
-                ui.painter().circle_filled(dot_center, 3.0, dot_color);
-                let acct_line = match &account {
-                    Some((display, user)) if !user.trim().is_empty() && display != user => {
-                        format!("账号：{user}（{display}）")
-                    }
-                    Some((display, _)) => format!("账号：{display}"),
-                    None => "账号：未登录".to_string(),
-                };
-                let tip = format!(
-                    "实例：{id}\n{acct_line}\n状态：{}\n\n左键切换 · 右键更多操作（登录/退出/刷新/再加账号）",
-                    status.label()
-                );
-                let resp = resp.on_hover_text(if available {
-                    tip
+            })
+            .collect();
+        let mut action: Option<TopDriveAction> = None;
+        for (i, id, name, kind, available, status, account) in drives {
+            let selected = i == self.active;
+            let dot_color = match &status {
+                AccountStatus::LoggedIn => t.success,
+                AccountStatus::ReadOnly(_) => t.warning,
+                AccountStatus::LoggedOut => t.warning,
+                AccountStatus::Failed(_) => t.error,
+                _ => t.text_weak,
+            };
+            let brand = egui::Color32::from_rgb(
+                kind.brand_color()[0],
+                kind.brand_color()[1],
+                kind.brand_color()[2],
+            );
+            let text_color = if selected {
+                if t.dark {
+                    egui::Color32::from_rgb(18, 18, 22)
                 } else {
-                    "该网盘未初始化成功".to_string()
-                });
-                let mut ctx_action: Option<TopDriveAction> = None;
-                resp.context_menu(|ui| {
-                    ui.set_min_width(180.0);
-                    if ui.button("🔐 登录 / 更换账号…").clicked() {
-                        ctx_action = Some(TopDriveAction::Login(id.clone()));
-                        ui.close();
-                    }
-                    if ui.button("🚪 退出登录（仅清本地凭证）").clicked() {
-                        ctx_action = Some(TopDriveAction::Logout(id.clone()));
-                        ui.close();
-                    }
-                    if ui.button("🔄 刷新账号状态").clicked() {
-                        ctx_action = Some(TopDriveAction::Refresh(id.clone()));
-                        ui.close();
-                    }
+                    egui::Color32::WHITE
+                }
+            } else {
+                t.text
+            };
+            let fill = if selected { brand } else { t.card };
+            let mut btn = egui::Button::new(
+                egui::RichText::new(format!("{} {}", kind.icon(), name))
+                    .size(13.0)
+                    .color(text_color),
+            )
+            .fill(fill)
+            .corner_radius(theme::radius(14));
+            if !selected {
+                btn = btn.stroke(egui::Stroke::new(1.0, t.border));
+            }
+            let resp = ui.add(btn);
+            // 状态点画在按钮左侧
+            let dot_center = resp.rect.left_top() + egui::vec2(9.0, resp.rect.height() / 2.0);
+            ui.painter().circle_filled(dot_center, 3.0, dot_color);
+            let acct_line = match &account {
+                Some((display, user)) if !user.trim().is_empty() && display != user => {
+                    format!("账号：{user}（{display}）")
+                }
+                Some((display, _)) => format!("账号：{display}"),
+                None => "账号：未登录".to_string(),
+            };
+            let tip = format!(
+                "实例：{id}\n{acct_line}\n状态：{}\n\n左键切换 · 右键更多操作（登录/退出/刷新/再加账号）",
+                status.label()
+            );
+            let resp = resp.on_hover_text(if available {
+                tip
+            } else {
+                "该网盘未初始化成功".to_string()
+            });
+            let mut ctx_action: Option<TopDriveAction> = None;
+            resp.context_menu(|ui| {
+                ui.set_min_width(180.0);
+                if ui.button("🔐 登录 / 更换账号…").clicked() {
+                    ctx_action = Some(TopDriveAction::Login(id.clone()));
+                    ui.close();
+                }
+                if ui.button("🚪 退出登录（仅清本地凭证）").clicked() {
+                    ctx_action = Some(TopDriveAction::Logout(id.clone()));
+                    ui.close();
+                }
+                if ui.button("🔄 刷新账号状态").clicked() {
+                    ctx_action = Some(TopDriveAction::Refresh(id.clone()));
+                    ui.close();
+                }
+                if ui
+                    .button(format!("➕ 再加一个{}账号", kind.label()))
+                    .clicked()
+                {
+                    ctx_action = Some(TopDriveAction::AddAccount(kind));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("🗑 移除该实例（仅配置）").clicked() {
+                    ctx_action = Some(TopDriveAction::Remove(id.clone()));
+                    ui.close();
+                }
+            });
+            if ctx_action.is_some() {
+                action = ctx_action;
+            }
+            if resp.clicked() && available {
+                action = Some(TopDriveAction::Switch(i));
+            }
+        }
+        // 「＋ 添加」：打开「添加网盘 / 本机」选择对话框。
+        // 关键：即使当前一个网盘实例都没有（例如把某类实例全部删除后）也必须可用，
+        // 否则用户会陷入"删干净后无法再添加"的死角。
+        ui.add_space(4.0);
+        let plus = ui
+            .add_sized(
+                [64.0, 24.0],
+                egui::Button::new(
+                    egui::RichText::new("＋ 添加").size(12.0).color(t.text_weak),
+                )
+                .fill(t.card)
+                .corner_radius(theme::radius(14)),
+            )
+            .on_hover_text("添加网盘 / 本机（百度 · 夸克 · 光鸭 · 本机 · 演示）");
+        if plus.clicked() {
+            action = Some(TopDriveAction::OpenAddDialog);
+        }
+        if let Some(act) = action {
+            self.handle_top_action(act);
+        }
+    }
+
+    fn topbar_right(&mut self, ui: &mut egui::Ui) {
+        let t = self.theme;
+        // 主题快速切换
+        let mut theme_name = self.theme.name.to_string();
+        egui::ComboBox::from_id_salt("theme_quick")
+            .selected_text(egui::RichText::new("🎨").size(14.0))
+            .width(60.0)
+            .show_ui(ui, |ui| {
+                for th in theme::THEMES.iter() {
                     if ui
-                        .button(format!("➕ 再加一个{}账号", kind.label()))
+                        .selectable_label(theme_name == th.name, th.display)
                         .clicked()
                     {
-                        ctx_action = Some(TopDriveAction::AddAccount(kind));
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("🗑 移除该实例（仅配置）").clicked() {
-                        ctx_action = Some(TopDriveAction::Remove(id.clone()));
-                        ui.close();
-                    }
-                });
-                if ctx_action.is_some() {
-                    action = ctx_action;
-                }
-                if resp.clicked() && available {
-                    action = Some(TopDriveAction::Switch(i));
-                }
-            }
-            // 「＋ 添加」：打开「添加网盘 / 本机」选择对话框。
-            // 关键：即使当前一个网盘实例都没有（例如把某类实例全部删除后）也必须可用，
-            // 否则用户会陷入"删干净后无法再添加"的死角。
-            ui.add_space(4.0);
-            let plus = ui
-                .add_sized(
-                    [64.0, 24.0],
-                    egui::Button::new(
-                        egui::RichText::new("＋ 添加").size(12.0).color(t.text_weak),
-                    )
-                    .fill(t.card)
-                    .corner_radius(theme::radius(14)),
-                )
-                .on_hover_text("添加网盘 / 本机（百度 · 夸克 · 光鸭 · 本机 · 演示）");
-            if plus.clicked() {
-                action = Some(TopDriveAction::OpenAddDialog);
-            }
-            if let Some(act) = action {
-                self.handle_top_action(act);
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // 主题快速切换
-                let mut theme_name = self.theme.name.to_string();
-                egui::ComboBox::from_id_salt("theme_quick")
-                    .selected_text(egui::RichText::new("🎨").size(14.0))
-                    .width(60.0)
-                    .show_ui(ui, |ui| {
-                        for th in theme::THEMES.iter() {
-                            if ui
-                                .selectable_label(theme_name == th.name, th.display)
-                                .clicked()
-                            {
-                                theme_name = th.name.to_string();
-                            }
-                        }
-                    });
-                if theme_name != self.theme.name {
-                    self.theme = theme::by_name(&theme_name);
-                    self.cfg.ui.theme = theme_name.clone();
-                    self.settings_draft.theme = theme_name;
-                    self.save_config();
-                }
-                // 账号区
-                if let Some(slot) = self.drives.get(self.active) {
-                    let name = slot.display().to_string();
-                    let status = slot.status.clone();
-                    let quota = slot.account.as_ref().and_then(|a| a.quota);
-                    if let Some(q) = quota {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} / {}",
-                                wp_core::util::format_size(q.used),
-                                wp_core::util::format_size(q.total)
-                            ))
-                            .size(11.0)
-                            .color(t.text_weak),
-                        );
-                        ui.add(
-                            egui::ProgressBar::new(q.used_ratio())
-                                .desired_width(90.0)
-                                .fill(t.accent)
-                                .corner_radius(theme::radius(3)),
-                        );
-                    }
-                    let (status_text, status_color) = match &status {
-                        AccountStatus::LoggedIn => (name, t.success),
-                        AccountStatus::ReadOnly(_) => ("已登录（只读）".to_string(), t.warning),
-                        AccountStatus::Checking => ("检查中…".to_string(), t.warning),
-                        AccountStatus::LoggedOut => ("未登录".to_string(), t.warning),
-                        AccountStatus::Failed(_) => ("状态异常".to_string(), t.error),
-                        AccountStatus::Unknown => ("未知".to_string(), t.text_weak),
-                    };
-                    let mut do_login = false;
-                    let mut do_account = false;
-                    ui.menu_button(
-                        egui::RichText::new(format!("👤 {status_text}")).color(status_color),
-                        |ui| {
-                            if ui.button("🔐 登录 / 管理").clicked() {
-                                do_login = true;
-                                ui.close();
-                            }
-                            if ui.button("🔄 刷新状态").clicked() {
-                                do_account = true;
-                                ui.close();
-                            }
-                            if ui.button("🚪 退出登录").clicked() {
-                                do_account = false;
-                                do_login = false;
-                                if let Some(slot) = self.drives.get(self.active) {
-                                    let id = slot.id().to_string();
-                                    if let Some(drive) = slot.drive.clone() {
-                                        self.spawn(async move {
-                                            Event::LoggedOut {
-                                                drive: id,
-                                                result: drive.logout().await,
-                                            }
-                                        });
-                                    }
-                                }
-                                ui.close();
-                            }
-                        },
-                    );
-                    if do_login {
-                        self.open_login_dialog();
-                    }
-                    if do_account {
-                        let id = self.active_drive_id();
-                        self.refresh_account(&id);
+                        theme_name = th.name.to_string();
                     }
                 }
             });
-        });
+        if theme_name != self.theme.name {
+            self.theme = theme::by_name(&theme_name);
+            self.cfg.ui.theme = theme_name.clone();
+            self.settings_draft.theme = theme_name;
+            self.save_config();
+        }
+        // 账号区
+        if let Some(slot) = self.drives.get(self.active) {
+            let name = slot.display().to_string();
+            let status = slot.status.clone();
+            let quota = slot.account.as_ref().and_then(|a| a.quota);
+            if let Some(q) = quota {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} / {}",
+                        wp_core::util::format_size(q.used),
+                        wp_core::util::format_size(q.total)
+                    ))
+                    .size(11.0)
+                    .color(t.text_weak),
+                );
+                ui.add(
+                    egui::ProgressBar::new(q.used_ratio())
+                        .desired_width(90.0)
+                        .fill(t.accent)
+                        .corner_radius(theme::radius(3)),
+                );
+            }
+            let (status_text, status_color) = match &status {
+                AccountStatus::LoggedIn => (name, t.success),
+                AccountStatus::ReadOnly(_) => ("已登录（只读）".to_string(), t.warning),
+                AccountStatus::Checking => ("检查中…".to_string(), t.warning),
+                AccountStatus::LoggedOut => ("未登录".to_string(), t.warning),
+                AccountStatus::Failed(_) => ("状态异常".to_string(), t.error),
+                AccountStatus::Unknown => ("未知".to_string(), t.text_weak),
+            };
+            let mut do_login = false;
+            let mut do_account = false;
+            let status_label = crate::widgets::ellipsis(&status_text, 18);
+            ui.menu_button(
+                egui::RichText::new(format!("👤 {status_label}")).color(status_color),
+                |ui| {
+                    if ui.button("🔐 登录 / 管理").clicked() {
+                        do_login = true;
+                        ui.close();
+                    }
+                    if ui.button("🔄 刷新状态").clicked() {
+                        do_account = true;
+                        ui.close();
+                    }
+                    if ui.button("🚪 退出登录").clicked() {
+                        do_account = false;
+                        do_login = false;
+                        if let Some(slot) = self.drives.get(self.active) {
+                            let id = slot.id().to_string();
+                            if let Some(drive) = slot.drive.clone() {
+                                self.spawn(async move {
+                                    Event::LoggedOut {
+                                        drive: id,
+                                        result: drive.logout().await,
+                                    }
+                                });
+                            }
+                        }
+                        ui.close();
+                    }
+                },
+            );
+            if do_login {
+                self.open_login_dialog();
+            }
+            if do_account {
+                let id = self.active_drive_id();
+                self.refresh_account(&id);
+            }
+        }
+    }
+
+    /// 响应式顶栏：宽屏单行；窄屏（<1500px，含两个以上网盘实例时）拆成两行，
+    /// 第一行品牌 + 账号/状态，第二行网盘标签（可横向滚动）——避免标题/实例标签与状态栏重叠。
+    fn topbar(&mut self, ui: &mut egui::Ui, stacked: bool) {
+        if stacked {
+            // 注意：这里不能用 horizontal_centered——在 top panel 的纵向布局里它会吃掉全部剩余高度，
+            // 导致第二行可用高度为 0 而被裁剪。用固定行的 allocate_ui_with_layout。
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 26.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                self.topbar_brand(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.topbar_right(ui);
+                });
+                },
+            );
+            ui.add_space(2.0);
+            // 第二行：网盘实例标签（整行宽度独立使用，彻底避开右侧账号/容量区）。
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 28.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| self.topbar_drives(ui),
+            );
+        } else {
+            ui.horizontal_centered(|ui| {
+                self.topbar_brand(ui);
+                self.topbar_drives(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.topbar_right(ui);
+                });
+            });
+        }
     }
 
     pub fn open_login_dialog(&mut self) {
