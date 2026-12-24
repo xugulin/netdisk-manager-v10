@@ -5487,6 +5487,7 @@ dependencies = [
  "dirs",
  "eframe",
  "egui",
+ "futures-util",
  "image",
  "reqwest",
  "serde",

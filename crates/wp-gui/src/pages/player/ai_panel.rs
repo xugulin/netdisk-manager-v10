@@ -62,6 +62,15 @@ pub struct AiUi {
     pub config_msg: String,
     /// AI 配置页当前子 Tab：0 = 本地 AI 配置，1 = API 配置。
     pub config_tab: u8,
+    /// API 配置页「添加/编辑模型供应商」弹窗状态（不持久化）。
+    pub api_dialog_open: bool,
+    pub api_dialog_preset: String,
+    pub api_dialog_editing: Option<String>,
+    pub api_draft_name: String,
+    pub api_draft_base: String,
+    pub api_draft_model: String,
+    pub api_draft_key: String,
+    pub api_dialog_error: String,
 }
 
 /// `AI配置.json` 的序列化结构。
@@ -111,6 +120,14 @@ impl Default for AiUi {
             remember_api_keys: false,
             config_msg: String::new(),
             config_tab: 0,
+            api_dialog_open: false,
+            api_dialog_preset: String::new(),
+            api_dialog_editing: None,
+            api_draft_name: String::new(),
+            api_draft_base: String::new(),
+            api_draft_model: String::new(),
+            api_draft_key: String::new(),
+            api_dialog_error: String::new(),
         }
     }
 }
@@ -355,6 +372,7 @@ pub fn default_ai_config() -> AiConfig {
         providers: vec![
             ProviderConfig {
                 id: "remote-openai".into(),
+                display_name: "OpenAI".into(),
                 kind: ProviderKind::RemoteOpenAi,
                 enabled: false,
                 priority: 10,
@@ -365,6 +383,7 @@ pub fn default_ai_config() -> AiConfig {
             },
             ProviderConfig {
                 id: "local-llm".into(),
+                display_name: "本地 LLM".into(),
                 kind: ProviderKind::LocalLlm,
                 enabled: true,
                 priority: 20,
@@ -375,6 +394,7 @@ pub fn default_ai_config() -> AiConfig {
             },
             ProviderConfig {
                 id: "local-whisper".into(),
+                display_name: "本地 Whisper".into(),
                 kind: ProviderKind::LocalWhisper,
                 enabled: false,
                 priority: 30,

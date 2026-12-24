@@ -1,88 +1,85 @@
-# AI 配置页（左侧导航「传输」与「工具」之间，🤖 AI 机器人图标）— 2026-12-25，未发布
+# AI 配置页（左侧导航「传输」与「工具」之间，🤖 AI）— 2026-12-25，未发布
 
-> 用户要求：
-> 1. 导航栏「传输」和「工具」之间增加「AI」，点击后进行 AI 相关配置；图标用 **AI 机器人**（🤖）。
-> 2. **AI 设置页只进行 AI 模型相关的设置**。
-> 3. 顶部第一行：**多选 AI 模式：本地 / API**：
->    - 只选本地 → 只使用本地模型；
->    - 只选 API → 只使用在线 API 模型；
->    - 同时勾选本地 + API → **本地优先，API 补充**（本地候选全部失败后再走 API）。
-> 4. 第一行下面：**多 Tab 页**（横向切换按钮）：`💻 本地 AI 配置` / `🌐 API 配置`，点击切换对应配置视图。
+> 本页只做 AI 模型相关配置。
+> 顶部第一行：AI 模式多选（💻 本地 / 🌐 API）——仅本地 / 仅 API / 本地优先 + API 补充。
+> 第一行下面：两个横向切换 Tab：**💻 本地 AI 配置**（在线模型商店） / **🌐 API 配置**（DSH 风格模型供应商配置）。
 
-## 1. 入口与布局
+## 1. 模式（顶部第一行）
 
-- 左侧导航：网盘 → 账号 → 播放 → 传输 → **🤖 AI** → 工具 → 敏感词 → 日志 → 设置 → 关于。
-- 页面标题：`🤖 AI 配置`。
-- **第一行**：`AI 模式` 多选 `☑ 💻 本地` / `☑ 🌐 API` + 当前模式标签 + 右侧 `🔍 重新探测本地模型`、`💾 保存配置`。
-  - 至少保留一项：试图取消最后一个选项会自动恢复（不会出现两项都空）。
-  - 切换模式时自动跳到对应 Tab：仅 API → API Tab；仅本地 → 本地 Tab；两者都选 → 保持当前 Tab。
-- **第一行下面**：横向 Tab 按钮 `💻 本地 AI 配置` / `🌐 API 配置`；旁边显示当前 Tab 的 Provider 数量与是否被当前模式启用。
-- 模式说明：
-  - `仅本地模型`：只调用本地 Provider，在线 API 即使启用也被排除；
-  - `仅在线 API 模型`：只调用远端 Provider，本地 Provider 即使启用也被排除；
-  - `本地优先 + API 补充`：候选顺序 **本地组在前（组内按优先级）→ API 组在后（组内按优先级）**；本地全部失败才调用 API；
-  - 在本地/API 两 Tab 都可配置；若当前模式未勾选某类，该 Tab 顶部会提示“配置可编辑/保存，但实际不会调用”。
+- `☑ 💻 本地` / `☑ 🌐 API`，至少保留一项（取消最后一个会自动恢复）；旁边显示当前模式。
+- 语义：
+  - 仅本地 → 只调用本地模型（本地 Whisper 等）；
+  - 仅 API → 只调用在线 API 模型；
+  - 本地 + API → **本地优先、API 补充**（候选顺序本地组全部 → API 组全部；组内按 priority）。
+- 切换模式自动跳到对应 Tab（仅 API → API Tab；仅本地 → 本地 Tab；两者都选 → 保持当前 Tab），并自动保存。
+- wp-ai 实现：`AiConfig.use_local/use_api`（旧 `offline_only` 兼容并通过 `normalize_mode` 收敛）；`candidate_order_key` 本地组(0)/API组(1) + priority；`sorted_candidates`、`ProviderRegistry::candidates`、`select_provider`、`provider_statuses`、`no_provider_error` 均按模式过滤/排序。播放器 AI 面板的翻译/转写可用性也按模式过滤。
 
-## 2. 两个 Tab 各自内容（仅模型相关）
+## 2. 🌐 API 配置 Tab（DSH 风格模型供应商）
 
-### 💻 本地 AI 配置
-- 本地 AI 概览：已启用的本地 Provider、当前模式、AI 开关状态（只读）、配置保存/载入提示、`AI配置.json` 路径。
-- Provider 卡片：
-  - **本地 LLM**：Base URL（llama-server / vLLM 的 OpenAI 兼容端点）、模型、超时；
-  - **本地 Whisper**：whisper-cli 路径、ggml 模型路径、线程数、超时；
-  - 其它（Onnx 占位）：模型字段。
-- 底部：`＋ 本地 LLM`、`＋ 本地 Whisper`、`💾 保存 AI 配置`。
+**不再显示旧版内联字段表单（图2）。** 现在是精简供应商列表 + 添加/编辑弹窗：
 
-### 🌐 API 配置
-- API AI 概览：已启用的 API Provider、当前模式、AI 开关状态、`保存 API Key 到本机（明文，AI配置.json）`、配置提示/路径。
-- Provider 卡片（**远端 OpenAI 兼容**）：Base URL、模型、API Key（密码态）、超时、重试次数、分批大小。
-- 底部：`＋ 远端 OpenAI 兼容`、`💾 保存 AI 配置`。
+- 列表每行只显示：启用勾选、显示名称、启用/停用标记、id、`模型：xxx`、`API Key 已填写/未填写`；操作：`↑` `↓`（API 组内优先级）、`编辑`、`删除`。
+  - 列表顺序即 API 组内 priority；删除至少保留一个 Provider（全局）。
+  - 启用与 Key 状态一眼可见；不再把 Base URL / 模型 / Key / 超时 / 重试 / 分批全部摊在列表里。
+- **`＋ 添加模型供应商`** 按钮打开弹窗：
+  - 选择**默认供应商**：DeepSeek、OpenAI、通义千问、智谱 GLM、Kimi / Moonshot、硅基流动（一键带出 Base URL/默认模型，可改）；
+  - 或选择**自定义模型 API**：填写显示名称、API Base URL、模型、API Key（OpenAI 兼容 `/v1`）；
+  - `添加供应商` / `保存修改`、`取消`；校验名称/URL(http/https)/模型；同一预设 id 已存在则更新而非重复添加；自定义 id 自动为 `custom-api`、`custom-api-2`…
+  - 编辑弹窗可修改显示名称、Base URL、模型、API Key；id 不变。
+  - 添加/更新后：自动启用 API 模式（保留本地勾选）、切到 API Tab、自动保存配置。
+- API 概览卡片：已启用的 API 供应商、当前模型来源、`保存 API Key 到本机（明文，AI配置.json）` 选项、最近保存提示、配置路径。若当前模式未勾选 API，会提示“可编辑/保存但实际不会调用”。
+- 旧默认 Provider `remote-openai`（显示名 OpenAI / gpt-4o-mini）仍保留在列表里，可直接编辑或删除。
+- `ProviderConfig` 新增 `display_name`（`#[serde(default)]`，旧配置为空时按 base_url/id 推导），用于列表显示；`ai_key` 安全规则不变。
 
-### 两 Tab 共有
-- 每个 Provider 可启用/停用、同组内上/下调整优先级（`#10/#20/...`，数字越小越优先）、删除（全局至少保留一个）。
-- 组内优先级调整不会跨本地/API 组；`renumber_priorities` 重排编号，但候选顺序始终本地组优先。
-- 页面只做模型/API 模型相关配置；**AI 总开关、字幕与翻译语言、ffmpeg、隐私确认、播放期开关、生成/翻译操作仍在播放器「AI 助手」**。
-- 播放器 AI 面板的“离线优先”旧复选框已换成只读的 `模型来源：{mode_label}` 提示（模型来源在 AI 页第一行切换）；`can_translate` 与自动转写判定也按当前模式过滤，避免“模式没选该来源却仍尝试调用”。
+## 3. 💻 本地 AI 配置 Tab（在线模型商店）
 
-## 3. 模式语义实现（wp-ai）
+**不再显示图1 的本地 LLM/Whisper 内联配置。** 改为按本机配置和软件功能（本地 AI 字幕 / Whisper 语音识别）在线拉取的模型商店列表。
 
-`crates/wp-ai/src/lib.rs` `AiConfig` 新增：
-```rust
-pub use_local: bool; // 本地模型（默认 true）
-pub use_api: bool;   // 在线 API（默认 true；旧配置由 offline_only 兼容收敛）
-```
-- `mode_local()` = `use_local`；`mode_api()` = `use_api && !offline_only`（兼容旧 `offline_only`）。
-- `set_mode(local, api)`：至少一项；同步 `offline_only = !api`（旧字段继续被 wp-ai 外部/旧代码识别）。
-- `normalize_mode()`：载入旧配置 / 保存前收敛（旧 `offline_only=true` → 仅本地；都未选 → 仅本地；`use_api`/`offline_only` 同步）。
-- `provider_allowed(p)`：启用 + 来源模式过滤。
-- `candidate_order_key(p)`：`(本地0/API1, priority)`；`sorted_candidates`、`ProviderRegistry::candidates/candidate_configs` 均使用此顺序；`select_provider`/`provider_statuses`/`no_provider_error` 按模式过滤并提示。
-- 默认配置：`use_local=true, use_api=false, offline_only=true` → 仅本地（与旧默认一致）。
-- 旧 `AI配置.json`（没有 use_* 字段）：`offline_only=true` → 仅本地；`offline_only=false` → 本地优先+API补充；载入时规范化。
-- 播放器面板 `can_translate` / 字幕转写 `has_transcriber` 按模式过滤；错误提示带当前模型来源。
+- 在线来源：Hugging Face `ggerganov/whisper.cpp` 文件树 API（`https://huggingface.co/api/models/ggerganov/whisper.cpp/tree/main?recursive=false`）；只上架适合本软件本地 AI 字幕的 multilingual GGML Whisper 模型（6 个：Tiny/Base/Small/Medium/Large v3 Turbo/Large v3），文件名/大小以在线文件树为准。
+  - 拉取成功写入缓存 `AI模型商店.json`；下次在线失败自动回退缓存/内置大小并显示错误提示；顶部「🔄 刷新模型列表」可重新拉取。
+  - 来源/拉取时间显示在卡片上。
+- 本机配置探测：CPU 逻辑核数 + 内存（Windows `Get-CimInstance Win32_ComputerSystem`；Linux `/proc/meminfo`；macOS `sysctl`）+ OS/架构；显示 `本机：N 逻辑核 · X GB 内存 · windows x86_64` 与 `为你的配置推荐：...`。
+  - 推荐档：低配 → Tiny/Base；4–8 核/8–16GB → Base/Small；8 核+/16GB+ → Small；12 核+/32GB → Large v3 Turbo。
+  - 推荐分 = 质量基础分 + 推荐档加成 0.2（上限 5.0）；第三行推荐理由带“★ 最适合你的电脑配置 / 轻量档 / 可运行稍慢 / 高于本机推荐”等适配说明。
+- 表格 6 列（严格按需求）：
+  1. **序号**
+  2. **模型**：第 1 行加粗模型名；第 2 行小字简介；第 3 行小字推荐理由
+  3. **状态**：已安装显示 `已安装`；未安装留空；下载中显示 `下载中 N%` + 进度条 + 网速/已下载/总大小
+  4. **评分**：`★ 4.8`
+  5. **模型大小**：如 `465.0 MB` / `1.01 GB`
+  6. **操作**：未安装 `安装`；下载中禁用 `下载中…`；已安装 `卸载`
+- 排序：**已安装在前**，已安装组内按推荐分从高到低；**未安装在后**，未安装组内按推荐分从高到低（同分按文件名稳定排序）。
+- 安装：
+  - 后台线程从 HF `resolve/main/<file>` 流式下载到 `<数据目录>/工具/whisper/models/<file>.part`，完成后原子重命名；失败清理 `.part`、显示错误、按钮回到 `安装`。
+  - 进度/网速：每 ~250ms 更新 `downloaded / total / speed`；网速做指数平滑；UI 每 400ms 重绘。
+  - 安装完成事件 → 自动启用本地 Whisper Provider（若不存在则补建）、`model` 指向已安装文件、`enabled=true`、至少勾选本地模式（保留 API 勾选），自动保存 `AI配置.json`；并弹出“安装完成”toast。
+  - 下载地址可用环境变量 `WP_AI_STORE_BASE_URL` 指向镜像/测试服务器（默认 HF）。
+- 卸载：`卸载` 删除模型文件；若本地 Whisper 正指向它，则自动切到下一个已安装模型（无则清空并停用），自动保存；toast 提示。
+- 测试/联调钩子：`WP_AI_STORE_INSTALL=ggml-tiny.bin`（打开页面自动点一次安装）、`WP_AI_STORE_BASE_URL`；`WP_AI_MODE=local|api|both`、`WP_AI_TAB=local|api`、`WP_AI_OPEN_ADD=1`。
+- 已知网络情况：本机实测 HF 下载约 0.1–0.7 MB/s（Tiny 74MB 约需数分钟）；完整安装/卸载流程已用**本地镜像的小文件**验证（见 §5），真实 74MB 模型只截到了下载中进度/网速；在较快网络下应可正常下完。
 
-## 4. 持久化与安全
+## 4. 持久化 / 安全
 
-- 文件：`<数据目录>/AI配置.json`（原子写；启动时 `load_saved` 先于 `autodetect_tools` 载入，后者只补空字段；兼容 UTF-8 BOM）。
-- 保存内容：`AiConfig`（Provider 列表、启用/优先级/Base URL/模型/超时/重试/分批/线程/路径、`offline_only`、`use_local`、`use_api`、`allow_during_playback`）、AI 总开关、语言/ffmpeg/隐私/自动生成等现有内存值、`remember_api_keys` 与可选 `api_keys`。
-- **API Key 安全**：`ProviderConfig.api_key` 有 `#[serde(skip_serializing)]`；默认只在运行内存，不写日志/不落盘；只有勾选「保存 API Key 到本机」才写入 `api_keys`（明文，本机文件）；取消勾选后再保存会清除。
-- 文件缺失/损坏：`load_saved` 返回 false，保留当前内存值并提示；不阻止启动。
+- `<数据目录>/AI配置.json`（原子写；启动 `load_saved` 先于 `autodetect_tools`；兼容 UTF-8 BOM）。
+- 保存：`AiConfig`（`use_local/use_api/offline_only`、Provider 列表含 `display_name`、base/model/priority/enabled/超时/重试/分批/线程/路径）、AI 总开关、语言/ffmpeg/隐私/自动生成等现有内存值、`remember_api_keys` 与可选 `api_keys`。
+- **API Key**：`ProviderConfig.api_key` 仍 `#[serde(skip_serializing)]`；默认只保存在本次运行内存、不写日志/不落盘；只有勾选「保存 API Key 到本机」才明文写入 `api_keys`（本机文件）；取消勾选再保存会清空。添加/编辑弹窗的 Key 为密码框。
+- 模型文件不写入配置；只保存本地 Whisper 的模型路径。`AI模型商店.json` 只缓存文件大小/拉取时间，无敏感信息。
 
 ## 5. 测试与截图
 
-- wp-ai 新增模式测试：
-  - `mode_local_only_excludes_api_even_if_enabled`
-  - `mode_api_only_excludes_local_even_if_enabled`
-  - `mode_both_sorts_local_first_then_api`
-  - `mode_normalize_migrates_old_offline_only_and_keeps_one_source`
-  - `tests_local`: `both_mode_prefers_local_then_api_fallback`（本地失败 → API 补充）、`api_only_mode_does_not_call_local`
-- wp-gui：`ai_config_save_load_roundtrip_and_api_key_opt_in` 增加模式 both 往返断言；默认配置断言仅本地。
-- 测试结果：`cargo test -p wp-ai --all-features` → **71 通过 + 5 doc-tests**；`cargo test -p wp-gui` → **82 通过 / 1 ignored**。
+- `cargo test -p wp-gui`：**89 通过 / 1 ignored**。新增：
+  - `pages::ai_store` 4 项：硬件推荐档位；目录合法性；已安装优先+推荐分排序+卸载事件；本地 HTTP 镜像的完整 `start_install → 进度/临时文件 → 事件 → 文件内容 → uninstall → 删除`。
+  - `pages::ai` 3 项：默认预设添加（保留本地并启用 API、自动切 Tab、重复预设更新不重复）；自定义 API 唯一 id + 编辑；表单校验。
+- `cargo test -p wp-ai --all-features`：**71 通过 + 5 doc-tests**（模式过滤/排序/旧配置归一化等）。
 - 截图（`出/会员限速研究/logs/xunlei_reverse/`）：
-  - `ai-tabs-local.png`（1280×800：第一行 AI 模式多选；第二行本地/API Tab；本地 Tab 显示本地 LLM + Whisper）
-  - `ai-tabs-api.png`（1280×800：本地+API 都选，切到 API Tab；显示 API Key 保存、远端 Provider、API Key 字段）
-  - 旧版：`ai-model-only.png`（本次 Tab/模式前）等。
-- 测试数据：`layout_test_data`；未写入真实 API Key（测试密钥仅 `sk-test-secret`）。
+  - `ai-store-local.png`：本地模型商店（在线 HF 拉取，本机 8 核/16GB，推荐 Whisper Small；排序 Small 5.0 → Turbo 4.7 → Base 4.6 → Medium 4.5 → Large 4.4 → Tiny 4.2）
+  - `ai-store-downloading.png`：真实 HF 下载中（Tiny：下载中 1%、进度条、692KB/s · 0.9MB/74.1MB、按钮禁用“下载中…”）
+  - `ai-store-installed.png`：经本地镜像完成安装后的列表——Tiny 已安装排首位、状态“已安装”、按钮变“卸载”，其余未安装按推荐分排序；toast“安装完成，已启用本地 Whisper / AI 配置已保存”
+  - `ai-api-list.png`：API Tab 精简供应商列表（OpenAI 行、启用/Key 状态、↑↓/编辑/删除、添加按钮）
+  - `ai-api-add-dialog.png`：添加模型供应商弹窗（默认供应商按钮 + 自定义模型 API；DeepSeek 预填）
+  - 历史截图：`ai-tabs-local.png` / `ai-tabs-api.png` / `ai-model-only.png`（本次重构前）
+- 测试数据：`layout_test_data`。本次安装测试用本地镜像 3MB 占位 `ggml-tiny.bin` 验证完整流程，测试后已清理该文件与测试 `AI配置.json`（避免把占位模型留在数据里）；`ai-store-installed.png` 为测试过程截图。
 
 ## 6. 未发布
 
-本地提交、本地构建与本地包更新；**未 push GitHub、未创建 Release**。
+本地提交、本地 release 构建与本地包更新；**未 push GitHub、未创建 Release**。

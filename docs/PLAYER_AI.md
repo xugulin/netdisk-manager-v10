@@ -480,6 +480,12 @@ P3 摘要新增 14 项：窗口切分/条数上限、5–10 分钟 clamp、JSON 
 - **AI 模式多选 + 两个配置 Tab**：第一行 `AI 模式` 多选 `本地` / `API`（仅本地 / 仅 API / 本地优先+API补充），
   第一行下面横向 Tab：`💻 本地 AI 配置` / `🌐 API 配置`。wp-ai 的 `AiConfig` 新增 `use_local` / `use_api`，
   候选按「本地组优先 → API 组」排序；`offline_only` 作为旧字段继续兼容并在载入/保存时规范化。
+- **本地 Tab 改为在线模型商店**（`pages/ai_store.rs`）：从 Hugging Face whisper.cpp 文件树在线拉取 Whisper GGML 模型，
+  按本机 CPU/内存推荐打分，表格 6 列（序号/名称+简介+推荐理由/状态/评分/大小/操作）；已安装优先、组内按推荐分排序；
+  支持后台流式安装（进度+网速）、卸载，安装后自动写入并启用本地 Whisper Provider。
+- **API Tab 改为 DSH 风格模型供应商**：紧凑列表 + 「添加模型供应商」弹窗（DeepSeek/OpenAI/通义千问/智谱/Kimi/硅基流动 预设
+  或自定义模型 API；编辑/删除/启停/组内排序）。旧的内联 Base URL/模型/Key/超时/重试/分批表单不再显示。
+  `ProviderConfig` 新增 `display_name`（旧配置为空时按 base_url/id 推导）。
 - 与播放器 AI 面板共用 `app.player.ai`；配置页修改后播放器立即可用（反之亦然）。
 - 持久化：`<数据目录>/AI配置.json`（`wp_core::paths::atomic_write`）；启动时 `load_saved` 后再
   `autodetect_tools` 补空字段。`ProviderConfig.api_key` 仍 `skip_serializing`；只有勾选

@@ -2,6 +2,7 @@
 pub mod about;
 pub mod accounts;
 pub mod ai;
+pub mod ai_store;
 pub mod browser;
 pub mod guard_page;
 pub mod logs;

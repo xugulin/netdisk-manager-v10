@@ -267,6 +267,9 @@ fn default_batch_size() -> usize {
 pub struct ProviderConfig {
     /// 唯一 id（注册/事件/UI 都靠它）。
     pub id: String,
+    /// 显示名称（AI 配置页 / Provider 列表用；旧配置为空时由 UI 按 base_url/id 推导）。
+    #[serde(default)]
+    pub display_name: String,
     pub kind: ProviderKind,
     /// 是否启用（停用的 Provider 不进入候选/回退链）。
     pub enabled: bool,
@@ -301,6 +304,7 @@ impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
             id: "remote".into(),
+            display_name: String::new(),
             kind: ProviderKind::RemoteOpenAi,
             enabled: false,
             priority: 100,
