@@ -36,7 +36,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         .color(t.text),
                 );
                 ui.label(
-                    RichText::new("Provider · 字幕生成与翻译 · 本地工具 · 隐私")
+                    RichText::new("AI 模型设置：Provider · 接口地址 · 模型 · API Key · 本地模型")
                         .size(12.0)
                         .color(t.text_weak),
                 );
@@ -44,7 +44,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     if widgets::primary_button(ui, &t, "💾 保存配置").clicked() {
                         save_now = true;
                     }
-                    if widgets::secondary_button(ui, &t, "🔍 重新探测本地工具").clicked() {
+                    if widgets::secondary_button(ui, &t, "🔍 重新探测本地模型").clicked() {
                         autodetect_now = true;
                     }
                 });
@@ -52,42 +52,53 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             widgets::hint(
                 ui,
                 &t,
-                "与播放器「AI 助手」共用同一份配置：这里改 Provider、API Key、语言/隐私开关，播放器 AI 面板立即生效。\n保存位置：数据目录下的 AI配置.json；下次启动自动载入。",
+                "本页只做 AI 模型相关设置（Provider / 接口 / 模型 / API Key / 本地模型）；与播放器「AI 助手」共用 Provider 配置，保存后立即生效。\nAI 总开关、字幕与翻译语言、隐私确认、播放期开关请在播放器「AI 助手」中设置。",
             );
             ui.add_space(6.0);
 
-            // ── 总开关 + 状态
+            // ── 模型总览（AI 设置页只做模型相关配置）
             widgets::card(ui, &t, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let mut enabled = ai.enabled;
-                    if ui
-                        .checkbox(&mut enabled, "启用 AI 功能")
-                        .on_hover_text("关闭后不加载本地模型、不上传字幕、不调用任何 Provider")
-                        .changed()
-                    {
-                        ai.set_enabled(enabled);
-                    }
+                    ui.label(
+                        RichText::new("AI 模型")
+                            .size(14.0)
+                            .strong()
+                            .color(t.text),
+                    );
                     ui.separator();
                     ui.label(
                         RichText::new(ai_panel::enabled_summary(&ai.cfg))
                             .size(12.0)
                             .color(t.text_weak),
                     );
+                    if ai.enabled {
+                        ui.label(RichText::new("● AI 已开启").size(11.0).color(t.success));
+                    } else {
+                        ui.label(
+                            RichText::new("○ AI 当前关闭（在播放器「AI 助手」内开启）")
+                                .size(11.0)
+                                .color(t.text_weak),
+                        );
+                    }
                 });
-                if ai.enabled {
+                widgets::hint(
+                    ui,
+                    &t,
+                    "本页只配置 AI 模型：Provider、接口地址、模型名、API Key、本地模型与推理参数。\nAI 总开关、字幕生成语言 / 翻译语言、ffmpeg、隐私确认与播放期开关，请在播放器「AI 助手」中设置。",
+                );
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut ai.remember_api_keys,
+                        "保存 API Key 到本机（明文，AI配置.json）",
+                    );
                     widgets::hint(
                         ui,
                         &t,
-                        "AI 已启用：按 Provider 的启用状态与优先级（#数字越小越优先）选择；失败时自动回退下一个。",
+                        "默认不勾选：API Key 只保存在本次运行内存，不写日志/不落盘；勾选后明文写入本机文件，请只在个人电脑使用。",
                     );
-                } else {
-                    widgets::hint(
-                        ui,
-                        &t,
-                        "AI 当前关闭：不会运行本地 LLM / Whisper、不会上传字幕、不会调用任何 Provider。可以提前配置，开启后生效。",
-                    );
-                }
+                });
                 if !ai.config_msg.is_empty() {
                     ui.add_space(2.0);
                     ui.label(
@@ -97,128 +108,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     );
                 }
                 ui.add_space(2.0);
-                widgets::hint(
-                    ui,
-                    &t,
-                    &format!("配置文件：{}", cfg_path.display()),
-                );
-            });
-            ui.add_space(8.0);
-
-            // ── 字幕生成 / 翻译 / 工具 / API Key 保存
-            widgets::card(ui, &t, |ui| {
-                ui.set_min_width(ui.available_width());
-                widgets::section_title(ui, &t, "字幕、语言与本地工具");
-                ui.add_space(4.0);
-                egui::Grid::new("ai_page_basic_grid")
-                    .num_columns(2)
-                    .spacing([18.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("AI 生成字幕语言").size(12.5).color(t.text_weak));
-                        ui.horizontal(|ui| {
-                            let cur = ai_panel::GEN_LANGS
-                                .iter()
-                                .find(|(c, _)| *c == ai.gen_lang)
-                                .map(|(_, l)| *l)
-                                .unwrap_or("简体中文（默认）");
-                            egui::ComboBox::from_id_salt("ai_page_gen_lang")
-                                .width(190.0)
-                                .selected_text(cur)
-                                .show_ui(ui, |ui| {
-                                    for (code, label) in ai_panel::GEN_LANGS {
-                                        ui.selectable_value(
-                                            &mut ai.gen_lang,
-                                            code.to_string(),
-                                            label,
-                                        );
-                                    }
-                                });
-                            ui.checkbox(&mut ai.auto_generate, "打开无字幕视频时自动后台生成字幕");
-                        });
-                        ui.end_row();
-
-                        ui.label(RichText::new("ffmpeg 路径").size(12.5).color(t.text_weak));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut ai.ffmpeg_path)
-                                .desired_width(460.0)
-                                .hint_text("ffmpeg（或完整路径；空/ffmpeg 走 PATH）"),
-                        );
-                        ui.end_row();
-
-                        ui.label(RichText::new("字幕翻译语言").size(12.5).color(t.text_weak));
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("源语言").size(11.5).color(t.text_weak));
-                            egui::ComboBox::from_id_salt("ai_page_source_lang")
-                                .width(110.0)
-                                .selected_text(ai_panel::lang_label(&ai.source_lang))
-                                .show_ui(ui, |ui| {
-                                    for (code, label) in ai_panel::LANGS {
-                                        ui.selectable_value(
-                                            &mut ai.source_lang,
-                                            code.to_string(),
-                                            label,
-                                        );
-                                    }
-                                });
-                            ui.label(RichText::new("→").size(12.0).color(t.text_weak));
-                            egui::ComboBox::from_id_salt("ai_page_target_lang")
-                                .width(110.0)
-                                .selected_text(ai_panel::lang_label(&ai.target_lang))
-                                .show_ui(ui, |ui| {
-                                    for (code, label) in ai_panel::LANGS {
-                                        if code == "auto" {
-                                            continue;
-                                        }
-                                        ui.selectable_value(
-                                            &mut ai.target_lang,
-                                            code.to_string(),
-                                            label,
-                                        );
-                                    }
-                                });
-                            widgets::hint(
-                                ui,
-                                &t,
-                                "用于字幕翻译（源→目标；目标不支持自动识别）",
-                            );
-                        });
-                        ui.end_row();
-
-                        ui.label(RichText::new("运行时开关").size(12.5).color(t.text_weak));
-                        ui.vertical(|ui| {
-                            ui.checkbox(
-                                &mut ai.cfg.offline_only,
-                                "离线优先（只用本地 Provider；不向外发送字幕文本）",
-                            );
-                            ui.checkbox(
-                                &mut ai.cfg.allow_during_playback,
-                                "播放期间允许 AI 重任务（默认关，保护 4K 解码）",
-                            );
-                            ui.checkbox(
-                                &mut ai.privacy_ack,
-                                "我已了解：使用远端 Provider 时，字幕文本会发送到所配置的服务",
-                            );
-                        });
-                        ui.end_row();
-
-                        ui.label(
-                            RichText::new("API Key 保存")
-                                .size(12.5)
-                                .color(t.text_weak),
-                        );
-                        ui.vertical(|ui| {
-                            ui.checkbox(
-                                &mut ai.remember_api_keys,
-                                "记住 API Key（写入本机 AI配置.json，明文）",
-                            );
-                            widgets::hint(
-                                ui,
-                                &t,
-                                "默认不勾选：API Key 只保存在本次运行内存，不写入配置文件（日志/错误也会脱敏为 ***）。\n勾选后会把密钥明文写入本机数据目录；请只在个人电脑上使用，勿分享该文件。",
-                            );
-                        });
-                        ui.end_row();
-                    });
+                widgets::hint(ui, &t, &format!("配置文件：{}", cfg_path.display()));
             });
             ui.add_space(8.0);
 
@@ -456,7 +346,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                     widgets::hint(
                                         ui,
                                         &t,
-                                        "点击右上「重新探测本地工具」可自动填数据目录/工具/whisper 下的模型",
+                                        "点击右上「重新探测本地模型」可自动填数据目录/工具/whisper 下的模型",
                                     );
                                 });
                                 ui.horizontal(|ui| {
@@ -559,8 +449,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     if autodetect_now {
         app.player.ai.autodetect_tools(&root);
         app.player.ai.config_msg =
-            "已重新探测本地工具（ffmpeg / whisper-cli / ggml 模型）；如需保留请点「保存配置」".into();
-        app.toast(ToastKind::Info, "已重新探测本地工具");
+            "已重新探测本地模型（whisper-cli / ggml 模型）；如需保留请点「保存配置」".into();
+        app.toast(ToastKind::Info, "已重新探测本地模型");
     }
     if save_now {
         match app.player.ai.save_saved(&root) {

@@ -474,8 +474,9 @@ P3 摘要新增 14 项：窗口切分/条数上限、5–10 分钟 clamp、JSON 
 ## 2026-12-25 补充：独立「AI」配置页 + 持久化
 
 - 左侧导航新增 `🤖 AI`（AI 机器人图标，位于「传输」与「工具」之间）；点击打开 `crates/wp-gui/src/pages/ai.rs` 配置页。
-  页面包含：AI 总开关、生成字幕语言/ffmpeg、翻译源→目标语言、离线优先、播放期开关、隐私确认、
-  API Key 记住选项、Provider 卡片（远端 OpenAI 兼容 / 本地 LLM / 本地 Whisper；启用/优先级/删除/新增）等。
+  **该页只做 AI 模型相关设置**：Provider 卡片（远端 OpenAI 兼容 / 本地 LLM / 本地 Whisper；启用/优先级/删除/新增）、
+  Base URL/模型/API Key/超时/重试/分批/线程/本地模型路径、API Key 保存方式。
+  AI 总开关、字幕生成/翻译语言、ffmpeg、隐私确认、离线优先/播放期开关仍留在播放器「AI 助手」面板（两处共用状态，本页保存会保留这些内存值）。
 - 与播放器 AI 面板共用 `app.player.ai`；配置页修改后播放器立即可用（反之亦然）。
 - 持久化：`<数据目录>/AI配置.json`（`wp_core::paths::atomic_write`）；启动时 `load_saved` 后再
   `autodetect_tools` 补空字段。`ProviderConfig.api_key` 仍 `skip_serializing`；只有勾选
