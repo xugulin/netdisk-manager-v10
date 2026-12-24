@@ -10,7 +10,7 @@
 //! ```text
 //! --screenshot <png>   渲染若干帧后截图退出（无头环境配合 xvfb-run）
 //! --drive <id>         启动时选中哪个网盘实例（如 demo / local / baidu）
-//! --page  <name>       browser|transfers|logs|settings|guard|about
+//! --page  <name>       browser|transfers|ai|logs|settings|guard|about
 //! --frames <n>         截图/退出前渲染帧数（默认 20）
 //! --demo               等价于 --drive demo
 //! --version            打印版本

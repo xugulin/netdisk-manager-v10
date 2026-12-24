@@ -468,3 +468,17 @@ cargo clippy -p wp-ai --all-features --all-targets  # 0 warning
 P3 摘要新增 14 项：窗口切分/条数上限、5–10 分钟 clamp、JSON 围栏/字段别名/字符串时间戳容错、
 纯文本回退、Provider 失败降级（标题=首句）、时间轴合法化、缓存命中/语言失效/指纹失效、
 空字幕零调用、跨小时绝对时间、Markdown 渲染、空 JSON 章节兜底、JSON 往返与 find_chapter。
+
+---
+
+## 2026-12-25 补充：独立「AI」配置页 + 持久化
+
+- 左侧导航新增 `🤖 AI`（AI 机器人图标，位于「传输」与「工具」之间）；点击打开 `crates/wp-gui/src/pages/ai.rs` 配置页。
+  页面包含：AI 总开关、生成字幕语言/ffmpeg、翻译源→目标语言、离线优先、播放期开关、隐私确认、
+  API Key 记住选项、Provider 卡片（远端 OpenAI 兼容 / 本地 LLM / 本地 Whisper；启用/优先级/删除/新增）等。
+- 与播放器 AI 面板共用 `app.player.ai`；配置页修改后播放器立即可用（反之亦然）。
+- 持久化：`<数据目录>/AI配置.json`（`wp_core::paths::atomic_write`）；启动时 `load_saved` 后再
+  `autodetect_tools` 补空字段。`ProviderConfig.api_key` 仍 `skip_serializing`；只有勾选
+  「记住 API Key」才写入独立的 `api_keys` 映射（明文、仅本机），默认只保存在运行内存。
+- 新增测试 `ai_config_save_load_roundtrip_and_api_key_opt_in`（保存/载入/Key 勾选与取消/无文件）。
+- 详见 [AI配置页.md](AI配置页.md)。

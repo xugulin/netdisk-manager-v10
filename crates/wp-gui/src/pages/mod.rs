@@ -1,6 +1,7 @@
 //! 页面模块。
 pub mod about;
 pub mod accounts;
+pub mod ai;
 pub mod browser;
 pub mod guard_page;
 pub mod logs;

@@ -17,7 +17,7 @@
 //!   后每帧 `rc.paint_video(ui, size)` 贴到视频区；App 退出时 `rc.destroy(gl)` + `engine.shutdown()`。
 //!   该分支等 media-core E2 通过后由 Lead 决定切换默认（本页已预留 `backend` 与绘制分支）。
 
-mod ai_panel;
+pub mod ai_panel;
 mod ai_cache;
 mod danmaku_panel;
 mod flash_panel;

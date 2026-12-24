@@ -1,6 +1,7 @@
 //! AI 面板（T21 UI 骨架）：Provider 列表（启用/优先级）/ 翻译语言 / 进度占位 / 隐私提示。
 //!
-//! 配置对象用 `wp_ai::AiConfig`（当前只读写内存，不落盘）；
+//! 配置对象用 `wp_ai::AiConfig`；左侧「AI」配置页可将其保存到数据目录 `AI配置.json`
+//! （API Key 默认仅内存，勾选「记住 API Key」后才明文落盘）；
 //! 「AI 翻译字幕」按钮在 T20 翻译管线就绪后接 `wp_ai` 任务队列 + `wp-subtitle::build_bilingual_ass`
 //! + `PlayerCommand::AddSubtitleFile`（sub-add/sub-reload）注入。
 
@@ -8,9 +9,14 @@ use super::{PlayerAction, PlayerUi};
 use crate::theme::Theme;
 use crate::widgets;
 use egui::{RichText, Ui};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use wp_ai::{AiConfig, ProviderConfig, ProviderKind};
+
+/// AI 配置持久化文件名（位于数据目录根部；不含云端凭据，只保存 AI 设置）。
+pub const AI_CONFIG_FILE: &str = "AI配置.json";
 
 /// AI 面板状态（跨媒体保留配置）。
 pub struct AiUi {
@@ -50,6 +56,29 @@ pub struct AiUi {
     pub auto_generate: bool,
     /// AI 生成字幕的目标语言：默认简体中文（zh-CN）；可切换繁體/原语言/en/ja/ko。
     pub gen_lang: String,
+    /// 是否把 Provider 的 API Key 保存到本机 `AI配置.json`（默认否：只保存在本次运行内存）。
+    pub remember_api_keys: bool,
+    /// AI 配置页最近一次保存/载入提示。
+    pub config_msg: String,
+}
+
+/// `AI配置.json` 的序列化结构。
+///
+/// 注意：`wp_ai::ProviderConfig` 的 `api_key` 字段被 `skip_serializing`，不会随 `cfg` 写出；
+/// 只有用户明确勾选「记住 API Key」时，才把密钥写入单独的 `api_keys` 映射（明文、仅本机文件）。
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct AiSavedConfig {
+    enabled: bool,
+    cfg: AiConfig,
+    source_lang: String,
+    target_lang: String,
+    auto_generate: bool,
+    gen_lang: String,
+    ffmpeg_path: String,
+    privacy_ack: bool,
+    remember_api_keys: bool,
+    api_keys: BTreeMap<String, String>,
 }
 
 impl Default for AiUi {
@@ -77,11 +106,120 @@ impl Default for AiUi {
             gen_target: String::new(),
             auto_generate: false,
             gen_lang: "zh-CN".into(),
+            remember_api_keys: false,
+            config_msg: String::new(),
         }
     }
 }
 
 impl AiUi {
+    /// `AI配置.json` 的完整路径。
+    pub fn config_path(data_root: &Path) -> PathBuf {
+        data_root.join(AI_CONFIG_FILE)
+    }
+
+    /// 从数据目录载入已保存的 AI 配置；文件不存在/损坏时保留当前内存值并返回 false。
+    /// - `api_key` 不随 `cfg` 序列化；仅在 `api_keys` 映射中存在时恢复；
+    /// - 若本次运行内存里已有同 id Provider 的 Key（且文件没给），优先保留内存 Key。
+    pub fn load_saved(&mut self, data_root: &Path) -> bool {
+        let path = Self::config_path(data_root);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(_) => {
+                self.config_msg = format!("尚无已保存配置（{}）；当前为默认值", path.display());
+                return false;
+            }
+        };
+        // 兼容记事本等编辑器保存的 UTF-8 BOM。
+        let text = text.trim_start_matches('\u{feff}');
+        match serde_json::from_str::<AiSavedConfig>(&text) {
+            Ok(mut saved) => {
+                let old_keys: BTreeMap<String, String> = self
+                    .cfg
+                    .providers
+                    .iter()
+                    .filter(|p| !p.api_key.trim().is_empty())
+                    .map(|p| (p.id.clone(), p.api_key.clone()))
+                    .collect();
+                if saved.cfg.providers.is_empty() {
+                    saved.cfg.providers = default_ai_config().providers;
+                }
+                self.cfg = saved.cfg;
+                for p in &mut self.cfg.providers {
+                    if let Some(k) = saved.api_keys.get(&p.id) {
+                        p.api_key = k.clone();
+                    } else if p.api_key.trim().is_empty() {
+                        if let Some(k) = old_keys.get(&p.id) {
+                            p.api_key = k.clone();
+                        }
+                    }
+                }
+                self.enabled = saved.enabled;
+                if !saved.source_lang.trim().is_empty() {
+                    self.source_lang = saved.source_lang;
+                }
+                if !saved.target_lang.trim().is_empty() {
+                    self.target_lang = saved.target_lang;
+                }
+                if !saved.gen_lang.trim().is_empty() {
+                    self.gen_lang = saved.gen_lang;
+                }
+                if !saved.ffmpeg_path.trim().is_empty() {
+                    self.ffmpeg_path = saved.ffmpeg_path;
+                }
+                self.auto_generate = saved.auto_generate;
+                self.privacy_ack = saved.privacy_ack;
+                self.remember_api_keys = saved.remember_api_keys;
+                self.config_msg = format!("已载入：{}", path.display());
+                true
+            }
+            Err(e) => {
+                self.config_msg = format!("AI配置.json 解析失败：{e}（保留当前内存值）");
+                false
+            }
+        }
+    }
+
+    /// 保存 AI 配置到数据目录 `AI配置.json`（原子写入）。
+    /// 未勾选 `remember_api_keys` 时不会把任何 API Key 写入文件；勾选后明文写入本机文件。
+    pub fn save_saved(&mut self, data_root: &Path) -> std::result::Result<PathBuf, String> {
+        let mut api_keys = BTreeMap::new();
+        if self.remember_api_keys {
+            for p in &self.cfg.providers {
+                if !p.api_key.trim().is_empty() {
+                    api_keys.insert(p.id.clone(), p.api_key.clone());
+                }
+            }
+        }
+        let saved = AiSavedConfig {
+            enabled: self.enabled,
+            cfg: self.cfg.clone(),
+            source_lang: self.source_lang.clone(),
+            target_lang: self.target_lang.clone(),
+            auto_generate: self.auto_generate,
+            gen_lang: self.gen_lang.clone(),
+            ffmpeg_path: self.ffmpeg_path.clone(),
+            privacy_ack: self.privacy_ack,
+            remember_api_keys: self.remember_api_keys,
+            api_keys,
+        };
+        let text = serde_json::to_string_pretty(&saved)
+            .map_err(|e| format!("序列化 AI 配置失败：{e}"))?;
+        let path = Self::config_path(data_root);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
+        }
+        wp_core::paths::atomic_write(&path, text.as_bytes())
+            .map_err(|e| format!("写入 AI配置.json 失败：{e}"))?;
+        let key_note = if self.remember_api_keys && !saved.api_keys.is_empty() {
+            "API Key 已明文写入本机文件（请妥善保管）"
+        } else {
+            "API Key 未落盘（仅本次运行内存）"
+        };
+        self.config_msg = format!("已保存：{}（{key_note}）", path.display());
+        Ok(path)
+    }
+
     /// 设置 AI 总开关。关闭时立即取消占位任务并复位进度（不留下后台“忙”状态）。
     pub fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
@@ -193,7 +331,7 @@ impl AiUi {
 }
 
 /// 默认 Provider 列表：远端 OpenAI 兼容 / 本地 LLM / 本地 Whisper。
-fn default_whisper_threads() -> u32 {
+pub fn default_whisper_threads() -> u32 {
     std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(4)
@@ -299,7 +437,7 @@ pub fn enabled_summary(cfg: &AiConfig) -> String {
     }
 }
 
-const LANGS: [(&str, &str); 6] = [
+pub const LANGS: [(&str, &str); 6] = [
     ("auto", "自动识别"),
     ("zh", "中文"),
     ("en", "英语"),
@@ -309,7 +447,7 @@ const LANGS: [(&str, &str); 6] = [
 ];
 
 /// AI 生成字幕语言（默认简体中文；zh-CN 生成后会用 zhconv 统一转成简体）。
-const GEN_LANGS: [(&str, &str); 6] = [
+pub const GEN_LANGS: [(&str, &str); 6] = [
     ("zh-CN", "简体中文（默认）"),
     ("zh-TW", "繁體中文"),
     ("auto", "原语言（自动识别）"),
@@ -318,7 +456,7 @@ const GEN_LANGS: [(&str, &str); 6] = [
     ("ko", "한국어"),
 ];
 
-fn lang_label(code: &str) -> String {
+pub fn lang_label(code: &str) -> String {
     LANGS
         .iter()
         .find(|(c, _)| *c == code)
@@ -515,7 +653,7 @@ pub fn show(player: &mut PlayerUi, t: &Theme, ui: &mut Ui, actions: &mut Vec<Pla
         ui,
         t,
         "隐私：默认本地优先（离线模式）；远端 Provider 会把字幕文本发送到你配置的服务。\n\
-         API Key 目前只保存在内存，不写日志；持久化/系统钥匙串见 T21。",
+         API Key 默认只保存在内存、不写日志；可在左侧「AI」配置页保存配置（勾选「记住 API Key」才落盘到本机）。",
     );
     ui.checkbox(
         &mut player.ai.privacy_ack,
@@ -640,7 +778,7 @@ pub fn show(player: &mut PlayerUi, t: &Theme, ui: &mut Ui, actions: &mut Vec<Pla
                             egui::TextEdit::singleline(&mut provider.api_key)
                                 .password(true)
                                 .desired_width(120.0)
-                                .hint_text("仅内存"),
+                                .hint_text("仅内存；AI 页可记住"),
                         );
                     });
                 } else if provider.kind == wp_ai::ProviderKind::LocalWhisper {
@@ -790,5 +928,76 @@ mod tests {
     fn lang_label_falls_back_to_code() {
         assert_eq!(lang_label("zh"), "中文");
         assert_eq!(lang_label("xx"), "xx");
+    }
+
+    #[test]
+    fn ai_config_save_load_roundtrip_and_api_key_opt_in() {
+        let dir = std::env::temp_dir().join(format!("wp-ai-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut ai = AiUi::default();
+        ai.enabled = true;
+        ai.remember_api_keys = true;
+        ai.gen_lang = "en".into();
+        ai.target_lang = "ja".into();
+        ai.auto_generate = true;
+        if let Some(p) = ai
+            .cfg
+            .providers
+            .iter_mut()
+            .find(|p| p.kind == ProviderKind::RemoteOpenAi)
+        {
+            p.enabled = true;
+            p.base_url = "https://api.deepseek.com/v1".into();
+            p.model = "deepseek-chat".into();
+            p.api_key = "sk-test-secret".into();
+        }
+        let path = ai.save_saved(&dir).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("sk-test-secret"), "勾选后 Key 才写入文件");
+
+        let mut ai2 = AiUi::default();
+        assert!(ai2.load_saved(&dir));
+        assert!(ai2.enabled);
+        assert_eq!(ai2.gen_lang, "en");
+        assert_eq!(ai2.target_lang, "ja");
+        assert!(ai2.auto_generate);
+        let remote = ai2
+            .cfg
+            .providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::RemoteOpenAi)
+            .unwrap();
+        assert_eq!(remote.api_key, "sk-test-secret");
+        assert_eq!(remote.base_url, "https://api.deepseek.com/v1");
+        assert_eq!(remote.model, "deepseek-chat");
+
+        // 取消“记住 API Key”后保存：文件中不应再出现密钥。
+        ai2.remember_api_keys = false;
+        let path = ai2.save_saved(&dir).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("sk-test-secret"));
+        assert!(text.contains("remember_api_keys"));
+
+        // 没有 Key 的载入：默认 Provider 的 api_key 为空。
+        let mut ai3 = AiUi::default();
+        assert!(ai3.load_saved(&dir));
+        let remote = ai3
+            .cfg
+            .providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::RemoteOpenAi)
+            .unwrap();
+        assert!(remote.api_key.is_empty());
+
+        // 文件不存在：返回 false，不破坏默认配置。
+        let empty_dir = dir.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let mut ai4 = AiUi::default();
+        assert!(!ai4.load_saved(&empty_dir));
+        assert_eq!(ai4.cfg.providers.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

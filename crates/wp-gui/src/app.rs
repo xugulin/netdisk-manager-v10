@@ -25,6 +25,8 @@ pub enum Page {
     Accounts,
     Player,
     Transfers,
+    /// AI 配置（Provider / 字幕生成与翻译 / 隐私开关；与播放器 AI 助手共用状态）。
+    Ai,
     Tools,
     Guard,
     Logs,
@@ -39,6 +41,7 @@ impl Page {
             Page::Accounts => "账号",
             Page::Player => "播放",
             Page::Transfers => "传输",
+            Page::Ai => "AI",
             Page::Tools => "工具",
             Page::Guard => "敏感词",
             Page::Logs => "日志",
@@ -52,6 +55,7 @@ impl Page {
             Page::Accounts => "👤",
             Page::Player => "▶",
             Page::Transfers => "⇅",
+            Page::Ai => "🤖",
             Page::Tools => "🛠",
             Page::Guard => "🛡",
             Page::Logs => "📋",
@@ -970,6 +974,7 @@ impl App {
         let page = match dev.initial_page.as_deref() {
             Some("player") => Page::Player,
             Some("transfers") => Page::Transfers,
+            Some("ai") => Page::Ai,
             Some("tools") => Page::Tools,
             Some("settings") => Page::Settings,
             Some("accounts") => Page::Accounts,
@@ -1205,6 +1210,8 @@ impl App {
         }
         // 自动探测本地 ffmpeg / whisper-cli / ggml 模型（只填空字段，不覆盖用户配置）
         let ai_root = app.paths.root.clone();
+        // 先载入用户保存的 AI 配置（AI配置.json；API Key 默认不落盘），再用自动探测补空缺。
+        app.player.ai.load_saved(&ai_root);
         app.player.ai.autodetect_tools(&ai_root);
         app
     }
@@ -3353,6 +3360,7 @@ impl eframe::App for App {
                 Page::Accounts => pages::accounts::show(self, ui),
                 Page::Player => pages::player::show(self, ui),
                 Page::Transfers => pages::transfers::show(self, ui),
+                Page::Ai => pages::ai::show(self, ui),
                 Page::Tools => pages::tools::show(self, ui),
                 Page::Guard => pages::guard_page::show(self, ui),
                 Page::Logs => pages::logs::show(self, ui),
@@ -4173,6 +4181,7 @@ impl App {
             Page::Accounts,
             Page::Player,
             Page::Transfers,
+            Page::Ai,
             Page::Tools,
             Page::Guard,
             Page::Logs,
