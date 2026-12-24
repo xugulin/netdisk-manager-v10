@@ -133,77 +133,90 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let mut actions: Vec<Action> = Vec::new();
 
     // ── 路径栏 ───────────────────────────────────────────────
+    // 左侧：导航 + 面包屑；右侧：账号/容量 + 登录状态 + 筛选「⋯」+ 排序。
+    // 账号/容量信息放在筛选「⋯」左边（即用户要求的“⋯ 前面”），不再单独占一行。
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                s.back_len > 0,
-                egui::Button::new(RichText::new("←").size(15.0)).fill(t.card),
-            )
-            .on_hover_text("后退（Backspace）")
-            .clicked()
-        {
-            actions.push(Action::Back);
-        }
-        if ui
-            .add_enabled(
-                s.fwd_len > 0,
-                egui::Button::new(RichText::new("→").size(15.0)).fill(t.card),
-            )
-            .clicked()
-        {
-            actions.push(Action::Forward);
-        }
-        let at_root = s.path == "/";
-        if ui
-            .add_enabled(
-                !at_root,
-                egui::Button::new(RichText::new("⬆").size(14.0)).fill(t.card),
-            )
-            .on_hover_text("上级目录")
-            .clicked()
-        {
-            actions.push(Action::Navigate(parent_path(&s.path)));
-        }
-        if ui
-            .add(egui::Button::new(RichText::new("⟳").size(14.0)).fill(t.card))
-            .on_hover_text("刷新（F5）")
-            .clicked()
-        {
-            actions.push(Action::Refresh);
-        }
-        ui.add_space(4.0);
+    let path_full_w = ui.available_width();
+    let path_right_w = (path_full_w * 0.60).clamp(540.0, 640.0);
+    let path_left_w = (path_full_w - path_right_w - 8.0).max(180.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(path_left_w, 30.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            if ui
+                .add_enabled(
+                    s.back_len > 0,
+                    egui::Button::new(RichText::new("←").size(15.0)).fill(t.card),
+                )
+                .on_hover_text("后退（Backspace）")
+                .clicked()
+            {
+                actions.push(Action::Back);
+            }
+            if ui
+                .add_enabled(
+                    s.fwd_len > 0,
+                    egui::Button::new(RichText::new("→").size(15.0)).fill(t.card),
+                )
+                .clicked()
+            {
+                actions.push(Action::Forward);
+            }
+            let at_root = s.path == "/";
+            if ui
+                .add_enabled(
+                    !at_root,
+                    egui::Button::new(RichText::new("⬆").size(14.0)).fill(t.card),
+                )
+                .on_hover_text("上级目录")
+                .clicked()
+            {
+                actions.push(Action::Navigate(parent_path(&s.path)));
+            }
+            if ui
+                .add(egui::Button::new(RichText::new("⟳").size(14.0)).fill(t.card))
+                .on_hover_text("刷新（F5）")
+                .clicked()
+            {
+                actions.push(Action::Refresh);
+            }
+            ui.add_space(4.0);
 
-        // 面包屑
-        let crumbs = breadcrumb(&s.path);
-        egui::ScrollArea::horizontal()
-            .id_salt("crumbs")
-            .auto_shrink([false, true])
-            .max_height(26.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (i, (name, path)) in crumbs.iter().enumerate() {
-                        if i > 0 {
-                            ui.label(RichText::new("›").size(12.0).color(t.text_weak));
+            // 面包屑（在左侧剩余宽度内横向滚动）
+            let crumbs = breadcrumb(&s.path);
+            egui::ScrollArea::horizontal()
+                .id_salt("crumbs")
+                .auto_shrink([false, true])
+                .max_height(26.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (i, (name, path)) in crumbs.iter().enumerate() {
+                            if i > 0 {
+                                ui.label(RichText::new("›").size(12.0).color(t.text_weak));
+                            }
+                            let is_last = i + 1 == crumbs.len();
+                            let text = if is_last {
+                                RichText::new(name).size(13.0).strong().color(t.text)
+                            } else {
+                                RichText::new(name).size(13.0).color(t.accent)
+                            };
+                            if ui
+                                .add(egui::Button::new(text).fill(Color32::TRANSPARENT))
+                                .clicked()
+                                && !is_last
+                            {
+                                actions.push(Action::Navigate(path.clone()));
+                            }
                         }
-                        let is_last = i + 1 == crumbs.len();
-                        let text = if is_last {
-                            RichText::new(name).size(13.0).strong().color(t.text)
-                        } else {
-                            RichText::new(name).size(13.0).color(t.accent)
-                        };
-                        if ui
-                            .add(egui::Button::new(text).fill(Color32::TRANSPARENT))
-                            .clicked()
-                            && !is_last
-                        {
-                            actions.push(Action::Navigate(path.clone()));
-                        }
-                    }
+                    });
                 });
-            });
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // 排序
+        },
+    );
+    ui.allocate_ui_with_layout(
+        egui::vec2(path_right_w, 30.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            // 排序（最右）
             let mut sort = (s.sort, s.desc);
             egui::ComboBox::from_id_salt("sort_combo")
                 .selected_text(sort_label(sort.0, sort.1))
@@ -228,17 +241,67 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             if sort != (s.sort, s.desc) {
                 actions.push(Action::Sort(sort.0, sort.1));
             }
-            // 本地筛选
+
+            // 筛选：保留图片2里的「⋯」按钮形态，点击后在弹层里输入筛选词（实时生效）
             let mut filter = s.filter.clone();
-            ui.add(
-                egui::TextEdit::singleline(&mut filter)
-                    .desired_width(170.0)
-                    .hint_text("在当前目录筛选…"),
-            );
-            if filter != s.filter {
-                actions.push(Action::Filter(filter));
+            let filter_label = if s.filter.is_empty() { "⋯" } else { "⋯•" };
+            let filter_btn = ui.menu_button(
+                    RichText::new(filter_label).size(16.0).color(t.text).strong(),
+                    |ui| {
+                        ui.set_min_width(220.0);
+                        ui.label(
+                            RichText::new("在当前目录筛选")
+                                .size(12.0)
+                                .color(t.text_weak),
+                        );
+                        let _ = ui.add(
+                            egui::TextEdit::singleline(&mut filter)
+                                .desired_width(200.0)
+                                .hint_text("输入关键词，实时筛选当前目录…"),
+                        );
+                        if filter != s.filter {
+                            actions.push(Action::Filter(filter.clone()));
+                        }
+                        if !s.filter.is_empty() && ui.button("清除筛选").clicked() {
+                            actions.push(Action::Filter(String::new()));
+                            ui.close();
+                        }
+                    },
+                );
+            let _ = filter_btn.response.on_hover_text("筛选当前目录");
+            ui.add_space(8.0);
+
+            // 账号 / 容量 + 登录状态：位于「⋯」左侧（即筛选按钮前面）
+            if let Some(acc) = app.slot_by_id(&drive_id).and_then(|sl| sl.account.as_ref()) {
+                if let Some(q) = acc.quota {
+                    ui.label(RichText::new(q.summary()).size(11.0).color(t.text_weak));
+                }
+                let name = if acc.vip.is_empty() {
+                    acc.display_name.clone()
+                } else {
+                    format!("{} · {}", acc.display_name, acc.vip)
+                };
+                ui.label(
+                    RichText::new(crate::widgets::ellipsis(&name, 24))
+                        .size(12.0)
+                        .color(t.text_weak),
+                );
             }
-        });
+            let (status_text, color) = match &status {
+                AccountStatus::LoggedIn => ("🟢 已登录", t.success),
+                AccountStatus::ReadOnly(_) => ("🟠 已登录（只读）", t.warning),
+                AccountStatus::LoggedOut => ("🟡 未登录", t.warning),
+                AccountStatus::Checking => ("⏳ 检查中", t.warning),
+                AccountStatus::Failed(e) => (e.as_str(), t.error),
+                AccountStatus::Unknown => ("⚪ 未检查", t.text_weak),
+            };
+            ui.label(
+                RichText::new(crate::widgets::ellipsis(status_text, 50))
+                    .size(12.0)
+                    .color(color),
+            );
+        },
+    );
     });
     ui.add_space(6.0);
 
@@ -355,43 +418,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         });
 
     });
-    ui.add_space(2.0);
-    // 账号/容量信息独立一行（固定在工具栏下方右侧）。用固定高度 allocate，
-    // 不能直接 with_layout(right_to_left)：在纵向布局里它会占满剩余高度并把内容垂直居中到页面中部。
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), 20.0),
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-    if let Some(acc) = app.slot_by_id(&drive_id).and_then(|sl| sl.account.as_ref()) {
-        if let Some(q) = acc.quota {
-            ui.label(RichText::new(q.summary()).size(11.0).color(t.text_weak));
-        }
-        let name = if acc.vip.is_empty() {
-            acc.display_name.clone()
-        } else {
-            format!("{} · {}", acc.display_name, acc.vip)
-        };
-        ui.label(
-            RichText::new(crate::widgets::ellipsis(&name, 24))
-                .size(12.0)
-                .color(t.text_weak),
-        );
-    }
-    let (status_text, color) = match &status {
-        AccountStatus::LoggedIn => ("🟢 已登录", t.success),
-        AccountStatus::ReadOnly(_) => ("🟠 已登录（只读）", t.warning),
-        AccountStatus::LoggedOut => ("🟡 未登录", t.warning),
-        AccountStatus::Checking => ("⏳ 检查中", t.warning),
-        AccountStatus::Failed(e) => (e.as_str(), t.error),
-        AccountStatus::Unknown => ("⚪ 未检查", t.text_weak),
-    };
-    ui.label(
-        RichText::new(crate::widgets::ellipsis(status_text, 50))
-            .size(12.0)
-            .color(color),
-    );
-        },
-    );
     ui.add_space(4.0);
 
     // ── 文件表格 ─────────────────────────────────────────────

@@ -3307,17 +3307,14 @@ impl eframe::App for App {
 
         if !player_fullscreen {
             // ── 顶栏：网盘导航 + 账号区
-            // 宽屏单行；窄屏或实例较多时切换两行布局，避免与右侧账号/容量区重叠。
-            let topbar_need = 1500.0 + self.drives.len().saturating_sub(7) as f32 * 110.0;
-            let topbar_stacked = ctx.content_rect().width() < topbar_need;
             egui::Panel::top("topbar")
-                .exact_size(if topbar_stacked { 88.0 } else { theme::size::TOPBAR_H })
+                .exact_size(theme::size::TOPBAR_H)
                 .frame(
                     egui::Frame::NONE
                         .fill(self.theme.nav_bg)
                         .inner_margin(egui::Margin::symmetric(10, 6)),
                 )
-                .show(ui, |ui| self.topbar(ui, topbar_stacked));
+                .show(ui, |ui| self.topbar(ui));
 
             // ── 底栏：状态
             egui::Panel::bottom("statusbar")
@@ -3717,23 +3714,6 @@ impl App {
                 action = Some(TopDriveAction::Switch(i));
             }
         }
-        // 「＋ 添加」：打开「添加网盘 / 本机」选择对话框。
-        // 关键：即使当前一个网盘实例都没有（例如把某类实例全部删除后）也必须可用，
-        // 否则用户会陷入"删干净后无法再添加"的死角。
-        ui.add_space(4.0);
-        let plus = ui
-            .add_sized(
-                [64.0, 24.0],
-                egui::Button::new(
-                    egui::RichText::new("＋ 添加").size(12.0).color(t.text_weak),
-                )
-                .fill(t.card)
-                .corner_radius(theme::radius(14)),
-            )
-            .on_hover_text("添加网盘 / 本机（百度 · 夸克 · 光鸭 · 本机 · 演示）");
-        if plus.clicked() {
-            action = Some(TopDriveAction::OpenAddDialog);
-        }
         if let Some(act) = action {
             self.handle_top_action(act);
         }
@@ -3831,41 +3811,52 @@ impl App {
                 let id = self.active_drive_id();
                 self.refresh_account(&id);
             }
+            // 「＋ 添加」固定在右侧区域最左端：实例再多也始终可见；左侧溢出实例到此被截断/遮住。
+            ui.add_space(4.0);
+            let plus = ui
+                .add_sized(
+                    [64.0, 24.0],
+                    egui::Button::new(
+                        egui::RichText::new("＋ 添加").size(12.0).color(t.text_weak),
+                    )
+                    .fill(t.card)
+                    .corner_radius(theme::radius(14)),
+                )
+                .on_hover_text("添加网盘 / 本机（百度 · 夸克 · 光鸭 · 本机 · 演示）");
+            if plus.clicked() {
+                self.open_add_drive_dialog();
+            }
         }
     }
 
-    /// 响应式顶栏：宽屏单行；窄屏（<1500px，含两个以上网盘实例时）拆成两行，
-    /// 第一行品牌 + 账号/状态，第二行网盘标签（可横向滚动）——避免标题/实例标签与状态栏重叠。
-    fn topbar(&mut self, ui: &mut egui::Ui, stacked: bool) {
-        if stacked {
-            // 注意：这里不能用 horizontal_centered——在 top panel 的纵向布局里它会吃掉全部剩余高度，
-            // 导致第二行可用高度为 0 而被裁剪。用固定行的 allocate_ui_with_layout。
+    /// 单行顶栏：左侧固定预留右侧账号/容量区，左侧「品牌 + 网盘实例标签」在剩余区域内渲染并裁剪；
+    /// 实例过多时超出的标签直接被右侧区域截断（不再换行、不再盖住右侧组件）。
+    fn topbar(&mut self, ui: &mut egui::Ui) {
+        // 必须包在 horizontal 里，两个 allocate 子区才会并排在同一行（否则会上下换行）。
+        ui.horizontal(|ui| {
+            let full_w = ui.available_width();
+            let h = ui.available_height();
+            // 右侧账号/容量/主题 + 固定「＋ 添加」实际约 405px；预留 416px。
+            let right_w = 416.0_f32.min((full_w * 0.48).max(260.0));
+            let left_w = (full_w - right_w - 6.0).max(180.0);
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 26.0),
+                egui::vec2(left_w, h),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                self.topbar_brand(ui);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.topbar_right(ui);
-                });
+                    // 关键：裁剪左侧内容，超出右边界的实例标签不会再绘制到右侧账号区之上。
+                    let clip = ui.clip_rect().intersect(ui.max_rect());
+                    ui.set_clip_rect(clip);
+                    self.topbar_brand(ui);
+                    self.topbar_drives(ui);
                 },
             );
-            ui.add_space(2.0);
-            // 第二行：网盘实例标签（整行宽度独立使用，彻底避开右侧账号/容量区）。
+            // 右侧账号/容量/主题/添加：后绘制，位于上层，视觉上“盖住”左侧溢出部分。
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 28.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| self.topbar_drives(ui),
+                egui::vec2(right_w, h),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| self.topbar_right(ui),
             );
-        } else {
-            ui.horizontal_centered(|ui| {
-                self.topbar_brand(ui);
-                self.topbar_drives(ui);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.topbar_right(ui);
-                });
-            });
-        }
+        });
     }
 
     pub fn open_login_dialog(&mut self) {
