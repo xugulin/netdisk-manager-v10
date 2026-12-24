@@ -3,6 +3,7 @@
 use crate::pages;
 use crate::theme::{self, Theme};
 use crate::{dialogs, fonts};
+use crate::browser_login::{XunleiLoginMode, XunleiQrProvider};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
@@ -235,6 +236,11 @@ pub enum Event {
         drive: String,
         event: crate::browser_login::BrowserLoginEvent,
     },
+    /// 迅雷“类光鸭”登录：二维码/账号密码/短信后台服务事件。
+    XunleiLogin {
+        drive: String,
+        event: crate::browser_login::XunleiEvent,
+    },
     QrPolled {
         drive: String,
         result: Result<wp_drive::QrPoll, wp_core::Error>,
@@ -384,6 +390,22 @@ pub struct LoginDialog {
     pub sms_hint: String,
     pub token_text: String,
     pub tab: LoginTab,
+    /// 迅雷登录方式（内置浏览器自动定位：手机验证码/账号密码/微信/QQ/扫码）。
+    pub xunlei_mode: XunleiLoginMode,
+    /// 迅雷扫码提供方（迅雷 App / 微信 / QQ / 微博）。
+    pub xunlei_qr_provider: XunleiQrProvider,
+    /// 迅雷当前登录方式（扫码 / 手机短信 / 账号密码）。
+    pub xunlei_method: XunleiMethod,
+    pub xunlei_qr_texture: Option<egui::TextureHandle>,
+    pub xunlei_qr_png: Option<Vec<u8>>,
+    pub xunlei_qr_loading: bool,
+    /// 迅雷账号密码登录字段（仅内存，不落盘/不写日志）。
+    pub xunlei_account: String,
+    pub xunlei_password: String,
+    /// 短信登录状态（是否已发送验证码）。
+    pub xunlei_sms_sent: bool,
+    /// 迅雷登录服务状态文案。
+    pub xunlei_status: String,
     /// 短信验证码重发倒计时（60s）；None=可立即发送
     pub sms_resend_at: Option<Instant>,
     /// 浏览器登录状态提示
@@ -397,11 +419,40 @@ pub struct LoginDialog {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginTab {
     Qr,
+    /// 账号密码登录（迅雷；网页表单由内置 Chromium 离屏提交）。
+    Password,
     Cookie,
     Sms,
     Token,
     /// 浏览器登录（百度/夸克短信登录走网页风控组件，参考 V8.3 老项目「内置浏览器」）
     Browser,
+    /// 迅雷顶部分类：迅雷（扫码/手机短信/账号密码）
+    Xunlei,
+    /// 迅雷顶部分类：微信（扫码）
+    Wechat,
+    /// 迅雷顶部分类：QQ（扫码/账号密码）
+    Qq,
+    /// 迅雷顶部分类：微博（扫码/手机短信/账号密码）
+    Weibo,
+}
+
+/// 迅雷（以及 QQ/微博）登录方式子标签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum XunleiMethod {
+    #[default]
+    Qr,
+    Sms,
+    Password,
+}
+
+impl XunleiMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            XunleiMethod::Qr => "📱 扫码",
+            XunleiMethod::Sms => "📨 手机短信",
+            XunleiMethod::Password => "🔑 账号密码",
+        }
+    }
 }
 
 impl LoginDialog {
@@ -423,6 +474,16 @@ impl LoginDialog {
             sms_hint: String::new(),
             token_text: String::new(),
             tab: LoginTab::Qr,
+            xunlei_mode: XunleiLoginMode::default(),
+            xunlei_qr_provider: XunleiQrProvider::default(),
+            xunlei_method: XunleiMethod::default(),
+            xunlei_qr_texture: None,
+            xunlei_qr_png: None,
+            xunlei_qr_loading: false,
+            xunlei_account: String::new(),
+            xunlei_password: String::new(),
+            xunlei_sms_sent: false,
+            xunlei_status: String::new(),
             sms_resend_at: None,
             browser_status: String::new(),
             browser_busy: false,
@@ -728,6 +789,10 @@ pub struct App {
     pub browser_login_drive: Option<String>,
     /// 光鸭浏览器登录：等 begin_qr 拿到授权页 URL 后打开内置窗口
     pub browser_device_pending: Option<String>,
+    /// 迅雷“类光鸭”登录：后台离屏 Chromium 会话（二维码/账号密码/短信）。
+    pub xunlei_login_tx: Option<std::sync::mpsc::Sender<crate::browser_login::XunleiCmd>>,
+    pub xunlei_login_drive: Option<String>,
+    pub xunlei_login_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub event_tx: Sender<Event>,
     pub event_rx: Receiver<Event>,
     pub rt: Option<tokio::runtime::Handle>,
@@ -999,6 +1064,9 @@ impl App {
             browser_login_cancel: None,
             browser_login_drive: None,
             browser_device_pending: None,
+            xunlei_login_tx: None,
+            xunlei_login_drive: None,
+            xunlei_login_cancel: None,
             event_tx,
             event_rx,
             rt: Some(rt),
@@ -2668,6 +2736,55 @@ impl App {
                     }
                 }
             }
+            Event::XunleiLogin { drive, event } => {
+                use crate::browser_login::XunleiEvent as XE;
+                let ctx = self.ctx.clone();
+                let mut got_tokens: Option<String> = None;
+                if let Some(Dialog::Login(login)) = self.dialog.as_mut() {
+                    if login.drive != drive {
+                        return;
+                    }
+                    match event {
+                        XE::Status(s) => {
+                            login.xunlei_status = s.clone();
+                            login.browser_status = s;
+                        }
+                        XE::Qr { provider, png } => {
+                            login.xunlei_qr_provider = provider;
+                            login.xunlei_qr_loading = false;
+                            login.xunlei_qr_png = Some(png.clone());
+                            login.xunlei_status =
+                                format!("{} 二维码已就绪：{}", provider.title(), provider.hint());
+                            login.error.clear();
+                            if let Some(ctx) = &ctx {
+                                login.xunlei_qr_texture =
+                                    crate::fonts::png_texture(ctx, "xunlei-qr", &png);
+                            }
+                        }
+                        XE::SmsSent(msg) => {
+                            login.xunlei_sms_sent = true;
+                            login.sms_hint = msg.clone();
+                            login.xunlei_status = msg;
+                            login.sms_resend_at = Some(Instant::now() + Duration::from_secs(60));
+                            login.error.clear();
+                        }
+                        XE::Error(e) => {
+                            login.xunlei_qr_loading = false;
+                            login.xunlei_status = e.clone();
+                            login.error = e;
+                        }
+                        XE::Tokens(t) => {
+                            login.xunlei_qr_loading = false;
+                            login.error.clear();
+                            got_tokens = Some(t);
+                        }
+                    }
+                }
+                if let Some(t) = got_tokens {
+                    self.close_xunlei_session();
+                    self.login_token_async(&drive, t);
+                }
+            }
             Event::QrPolled { drive, result } => {
                 let mut device_done = false;
                 if let Some(Dialog::Login(login)) = self.dialog.as_mut() {
@@ -2742,7 +2859,7 @@ impl App {
                                     ToastKind::Info,
                                     "扫码得到的是只读会话（百度写操作需要网页版登录态），已自动打开内置登录窗口；关闭窗口即可取消",
                                 );
-                                self.start_browser_login(&drive);
+                        self.start_browser_login(&drive, XunleiLoginMode::default());
                             } else {
                                 self.toast(
                                     ToastKind::Warn,
@@ -3272,6 +3389,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         // 退出时先收掉内置登录窗口：否则登录线程随进程结束、Chromium 变孤儿留在桌面
+        self.close_xunlei_session();
         crate::browser_login::shutdown_active();
         // 先关闭网盘代理会话，再按序释放渲染桥 → 引擎
         self.close_stream_session();
@@ -3715,10 +3833,23 @@ impl App {
         if let Some(slot) = self.slot_by_id(&id) {
             let caps = slot.caps().map(|c| c.auth).unwrap_or_default();
             let kind_key = slot.cfg.kind.slug().to_string();
-            let preferred = self.login_tabs.get(&kind_key).copied();
+            let preferred_raw = self.login_tabs.get(&kind_key).copied();
+            let is_xunlei = slot.cfg.kind == DriveKind::Xunlei;
+            // 旧版迅雷登录方式（Qr/Password/Sms）统一映射到新版「迅雷」分类。
+            let preferred = match preferred_raw {
+                Some(LoginTab::Qr) | Some(LoginTab::Password) | Some(LoginTab::Sms)
+                    if is_xunlei =>
+                {
+                    Some(LoginTab::Xunlei)
+                }
+                Some(LoginTab::Cookie) if is_xunlei => None,
+                p => p,
+            };
             let mut dlg = LoginDialog::new(id.clone());
             dlg.caps = caps;
-            let fallback = if caps.qr {
+            let fallback = if is_xunlei {
+                LoginTab::Xunlei
+            } else if caps.qr {
                 LoginTab::Qr
             } else if caps.cookie {
                 LoginTab::Cookie
@@ -3733,14 +3864,76 @@ impl App {
             dlg.tab = preferred
                 .filter(|t| match t {
                     LoginTab::Qr => caps.qr,
+                    LoginTab::Password => false,
                     LoginTab::Cookie => caps.cookie,
                     LoginTab::Sms => caps.sms,
                     LoginTab::Token => caps.token,
                     LoginTab::Browser => caps.browser,
+                    LoginTab::Xunlei | LoginTab::Wechat | LoginTab::Qq | LoginTab::Weibo => {
+                        is_xunlei
+                    }
                 })
                 .unwrap_or(fallback);
+            let mut chosen = dlg.tab;
+            let mut provider = match chosen {
+                LoginTab::Wechat => XunleiQrProvider::Wechat,
+                LoginTab::Qq => XunleiQrProvider::Qq,
+                LoginTab::Weibo => XunleiQrProvider::Weibo,
+                _ => XunleiQrProvider::Xunlei,
+            };
+            // 开发/截图/联调：可按环境变量直接打开某个迅雷提供方与方式（不影响正常 UI 选择）。
+            if is_xunlei {
+                match std::env::var("WP_XUNLEI_PROVIDER")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "wechat" => {
+                        chosen = LoginTab::Wechat;
+                        provider = XunleiQrProvider::Wechat;
+                        dlg.tab = chosen;
+                    }
+                    "qq" => {
+                        chosen = LoginTab::Qq;
+                        provider = XunleiQrProvider::Qq;
+                        dlg.tab = chosen;
+                    }
+                    "weibo" => {
+                        chosen = LoginTab::Weibo;
+                        provider = XunleiQrProvider::Weibo;
+                        dlg.tab = chosen;
+                    }
+                    "xunlei" => {
+                        chosen = LoginTab::Xunlei;
+                        provider = XunleiQrProvider::Xunlei;
+                        dlg.tab = chosen;
+                    }
+                    _ => {}
+                }
+                match std::env::var("WP_XUNLEI_METHOD")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "sms" => dlg.xunlei_method = XunleiMethod::Sms,
+                    "password" => dlg.xunlei_method = XunleiMethod::Password,
+                    "qr" => dlg.xunlei_method = XunleiMethod::Qr,
+                    _ => {}
+                }
+            }
+            dlg.xunlei_qr_provider = provider;
+            let chosen_method = dlg.xunlei_method;
             self.dialog = Some(Dialog::Login(dlg));
-            if caps.qr {
+            if is_xunlei {
+                // 迅雷提供方分类：默认直接取所选提供方的扫码二维码；手机短信/账号密码由子标签切换。
+                if matches!(
+                    chosen,
+                    LoginTab::Xunlei | LoginTab::Wechat | LoginTab::Qq | LoginTab::Weibo
+                ) && chosen_method == XunleiMethod::Qr
+                {
+                    self.start_xunlei_qr(&id, provider);
+                }
+            } else if caps.qr {
                 self.start_qr_login(&id);
             }
         }
@@ -3760,9 +3953,76 @@ impl App {
         }
     }
 
+    /// 确保迅雷“类光鸭”登录后台会话已启动（离屏 Chromium；只启动一次）。
+    fn ensure_xunlei_session(&mut self, drive_id: &str) {
+        if self.xunlei_login_tx.is_some() && self.xunlei_login_drive.as_deref() == Some(drive_id) {
+            return;
+        }
+        self.close_xunlei_session();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tx_event = self.event_tx.clone();
+        let id2 = drive_id.to_string();
+        let sink = Box::new(move |ev| {
+            let _ = tx_event.send(Event::XunleiLogin {
+                drive: id2.clone(),
+                event: ev,
+            });
+        });
+        let tx = crate::browser_login::start_xunlei_session(
+            drive_id,
+            &self.paths.root,
+            cancel.clone(),
+            sink,
+        );
+        self.xunlei_login_tx = Some(tx);
+        self.xunlei_login_drive = Some(drive_id.to_string());
+        self.xunlei_login_cancel = Some(cancel);
+    }
+
+    /// 向迅雷后台登录会话发送命令（自动启动会话）。
+    pub fn send_xunlei_cmd(&mut self, drive_id: &str, cmd: crate::browser_login::XunleiCmd) {
+        self.ensure_xunlei_session(drive_id);
+        if let Some(tx) = &self.xunlei_login_tx {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    /// 关闭迅雷后台登录会话（取消并清理离屏 Chromium）。
+    pub fn close_xunlei_session(&mut self) {
+        if let Some(tx) = self.xunlei_login_tx.take() {
+            let _ = tx.send(crate::browser_login::XunleiCmd::Close);
+        }
+        if let Some(c) = self.xunlei_login_cancel.take() {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.xunlei_login_drive = None;
+    }
+
+    /// 获取/刷新迅雷扫码登录二维码（迅雷 App / 微信 / QQ / 微博）。
+    pub fn start_xunlei_qr(
+        &mut self,
+        drive_id: &str,
+        provider: crate::browser_login::XunleiQrProvider,
+    ) {
+        if let Some(Dialog::Login(d)) = self.dialog.as_mut() {
+            if d.drive == drive_id {
+                d.xunlei_qr_provider = provider;
+                d.xunlei_qr_loading = true;
+                d.xunlei_qr_png = None;
+                d.xunlei_qr_texture = None;
+                d.xunlei_status = format!("正在获取 {} 二维码…", provider.title());
+                d.error.clear();
+            }
+        }
+        self.send_xunlei_cmd(
+            drive_id,
+            crate::browser_login::XunleiCmd::StartQr { provider },
+        );
+    }
+
     /// 打开本机浏览器完成登录（百度/夸克的短信登录在网页风控组件里，参考 V8.3 老项目内置浏览器）。
     /// 用户在浏览器里完成短信/扫码/密码登录后，后台线程通过 CDP 读取 Cookie 并交给 `login_cookie`。
-    pub fn start_browser_login(&mut self, drive_id: &str) {
+    pub fn start_browser_login(&mut self, drive_id: &str, xunlei_mode: XunleiLoginMode) {
         let Some(slot) = self.slot_by_id(drive_id) else {
             return;
         };
@@ -3792,7 +4052,7 @@ impl App {
         let root = self.paths.root.clone();
         std::thread::spawn(move || {
             let id2 = id.clone();
-            crate::browser_login::run(
+            crate::browser_login::run_with_mode(
                 kind,
                 &id,
                 &root,
@@ -3803,6 +4063,7 @@ impl App {
                         event: ev,
                     });
                 }),
+                xunlei_mode,
             );
         });
     }

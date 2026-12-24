@@ -6,9 +6,11 @@
 use crate::app::{
     AddDriveDialog, App, ConfirmAction, CrossCopyDialog, DetailsDialog, Dialog, DirPicker,
     DirPickerAction, InputAction, InputDialog, LoginDialog, LoginTab, ShareDialog, ToastKind,
+    XunleiMethod,
 };
 use crate::theme::Theme;
 use crate::widgets;
+use crate::browser_login::{XunleiCmd, XunleiLoginMode, XunleiQrProvider};
 use egui::{RichText, Ui};
 use wp_core::model::{DriveKind, QrState, TaskState};
 
@@ -51,7 +53,7 @@ fn drive_kind_desc(kind: DriveKind) -> &'static str {
         DriveKind::Baidu => "扫码 / Cookie 登录；同一家可加多个账号实例（凭证隔离）",
         DriveKind::Quark => "扫码登录；可加多个账号实例",
         DriveKind::Guangya => "扫码 / 短信 / 令牌；可加多个账号实例",
-        DriveKind::Xunlei => "内置浏览器 / 令牌登录；可加多个账号实例",
+        DriveKind::Xunlei => "手机验证码 / 账号密码 / 微信 / QQ / 迅雷App扫码（内置浏览器）+ 令牌；可多实例",
         DriveKind::Local => "浏览与传输本机文件；单实例（已有则直接切换）",
         DriveKind::Fake => "内存演示数据、无需登录；用于界面与传输演练",
     }
@@ -137,42 +139,59 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
         title_row(ui, &t, &format!("登录 · {drive_name}"), &mut close);
 
         // 登录方式标签
-        ui.horizontal(|ui| {
+        let xunlei_ui = kind == DriveKind::Xunlei;
+        ui.horizontal_wrapped(|ui| {
             let mut tab = d.tab;
-            if d.caps.qr
-                && ui
-                    .selectable_label(tab == LoginTab::Qr, "📱 扫码")
-                    .clicked()
-            {
-                tab = LoginTab::Qr;
-            }
-            if d.caps.cookie
-                && ui
-                    .selectable_label(tab == LoginTab::Cookie, "🍪 Cookie")
-                    .clicked()
-            {
-                tab = LoginTab::Cookie;
-            }
-            if d.caps.sms
-                && ui
-                    .selectable_label(tab == LoginTab::Sms, "📨 短信")
-                    .clicked()
-            {
-                tab = LoginTab::Sms;
-            }
-            if d.caps.token
-                && ui
-                    .selectable_label(tab == LoginTab::Token, "🔑 令牌")
-                    .clicked()
-            {
-                tab = LoginTab::Token;
-            }
-            if d.caps.browser
-                && ui
-                    .selectable_label(tab == LoginTab::Browser, browser_tab_label())
-                    .clicked()
-            {
-                tab = LoginTab::Browser;
+            if xunlei_ui {
+                // 迅雷登录重排：顶部按提供方分类（迅雷 / 微信 / QQ / 微博）再选方式；令牌/内置浏览器兜底。
+                for (t, label) in [
+                    (LoginTab::Xunlei, "⚡ 迅雷"),
+                    (LoginTab::Wechat, "💬 微信"),
+                    (LoginTab::Qq, "🐧 QQ"),
+                    (LoginTab::Weibo, "🌐 微博"),
+                    (LoginTab::Token, "🔑 令牌"),
+                    (LoginTab::Browser, "🌐 内置浏览器"),
+                ] {
+                    if ui.selectable_label(tab == t, label).clicked() {
+                        tab = t;
+                    }
+                }
+            } else {
+                if d.caps.qr
+                    && ui
+                        .selectable_label(tab == LoginTab::Qr, "📱 扫码")
+                        .clicked()
+                {
+                    tab = LoginTab::Qr;
+                }
+                if d.caps.cookie
+                    && ui
+                        .selectable_label(tab == LoginTab::Cookie, "🍪 Cookie")
+                        .clicked()
+                {
+                    tab = LoginTab::Cookie;
+                }
+                if d.caps.sms
+                    && ui
+                        .selectable_label(tab == LoginTab::Sms, "📨 短信")
+                        .clicked()
+                {
+                    tab = LoginTab::Sms;
+                }
+                if d.caps.token
+                    && ui
+                        .selectable_label(tab == LoginTab::Token, "🔑 令牌")
+                        .clicked()
+                {
+                    tab = LoginTab::Token;
+                }
+                if d.caps.browser
+                    && ui
+                        .selectable_label(tab == LoginTab::Browser, browser_tab_label(kind))
+                        .clicked()
+                {
+                    tab = LoginTab::Browser;
+                }
             }
             if tab != d.tab {
                 // 离开浏览器标签时取消正在等待的浏览器登录，避免后台残留
@@ -181,12 +200,38 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                 }
                 d.tab = tab;
                 d.error.clear();
-                if tab == LoginTab::Qr && d.qr.is_none() {
-                    outcome = Some(LoginOutcome::StartQr);
-                }
-                // 点「内置浏览器」标签即直接打开内置登录窗口（不用再点一次按钮）
-                if tab == LoginTab::Browser && !d.browser_busy {
-                    outcome = Some(LoginOutcome::StartBrowser);
+                if xunlei_ui {
+                    if let Some(p) = match tab {
+                        LoginTab::Xunlei => Some(XunleiQrProvider::Xunlei),
+                        LoginTab::Wechat => Some(XunleiQrProvider::Wechat),
+                        LoginTab::Qq => Some(XunleiQrProvider::Qq),
+                        LoginTab::Weibo => Some(XunleiQrProvider::Weibo),
+                        _ => None,
+                    } {
+                        d.xunlei_qr_provider = p;
+                        d.xunlei_method = XunleiMethod::Qr;
+                        d.xunlei_qr_png = None;
+                        d.xunlei_qr_texture = None;
+                        d.xunlei_qr_loading = true;
+                        d.xunlei_sms_sent = false;
+                        d.sms_hint.clear();
+                        d.sms_code.clear();
+                        d.xunlei_status = format!("正在获取 {} 二维码…", p.title());
+                        outcome = Some(LoginOutcome::XunleiQrStart);
+                    } else if tab == LoginTab::Token {
+                        app.close_xunlei_session();
+                    } else if tab == LoginTab::Browser && !d.browser_busy {
+                        app.close_xunlei_session();
+                        outcome = Some(LoginOutcome::StartBrowser);
+                    }
+                } else {
+                    if tab == LoginTab::Qr && d.qr.is_none() {
+                        outcome = Some(LoginOutcome::StartQr);
+                    }
+                    // 点「内置浏览器」标签即直接打开内置登录窗口（不用再点一次按钮）。
+                    if tab == LoginTab::Browser && !d.browser_busy {
+                        outcome = Some(LoginOutcome::StartBrowser);
+                    }
                 }
             }
         });
@@ -204,6 +249,479 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
         }
 
         match d.tab {
+            LoginTab::Xunlei | LoginTab::Wechat | LoginTab::Qq | LoginTab::Weibo
+                if kind == DriveKind::Xunlei =>
+            {
+                let provider = match d.tab {
+                    LoginTab::Xunlei => XunleiQrProvider::Xunlei,
+                    LoginTab::Wechat => XunleiQrProvider::Wechat,
+                    LoginTab::Qq => XunleiQrProvider::Qq,
+                    _ => XunleiQrProvider::Weibo,
+                };
+                let methods: &[XunleiMethod] = match provider {
+                    XunleiQrProvider::Xunlei => {
+                        &[XunleiMethod::Qr, XunleiMethod::Sms, XunleiMethod::Password]
+                    }
+                    XunleiQrProvider::Wechat => &[XunleiMethod::Qr],
+                    XunleiQrProvider::Qq => &[XunleiMethod::Qr, XunleiMethod::Password],
+                    XunleiQrProvider::Weibo => {
+                        &[XunleiMethod::Qr, XunleiMethod::Sms, XunleiMethod::Password]
+                    }
+                };
+                if !methods.contains(&d.xunlei_method) {
+                    d.xunlei_method = XunleiMethod::Qr;
+                }
+                if methods.len() > 1 {
+                    ui.horizontal_wrapped(|ui| {
+                        for m in methods {
+                            let selected = d.xunlei_method == *m;
+                            if ui.selectable_label(selected, m.label()).clicked()
+                                && d.xunlei_method != *m
+                            {
+                                d.xunlei_method = *m;
+                                d.error.clear();
+                                d.sms_hint.clear();
+                                d.xunlei_sms_sent = false;
+                                d.xunlei_status.clear();
+                                if *m == XunleiMethod::Qr {
+                                    d.xunlei_qr_png = None;
+                                    d.xunlei_qr_texture = None;
+                                    d.xunlei_qr_loading = true;
+                                    d.xunlei_status =
+                                        format!("正在获取 {} 二维码…", provider.title());
+                                    outcome = Some(LoginOutcome::XunleiQrStart);
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+                match (provider, d.xunlei_method) {
+                    (_, XunleiMethod::Qr) => {
+                        widgets::hint(
+                            ui,
+                            &t,
+                            &format!(
+                                "{} 扫码登录：用 {} 扫描下方二维码并确认授权；二维码由内置登录页实时生成并显示在本程序内，登录成功后自动导入会话。",
+                                provider.title(),
+                                match provider {
+                                    XunleiQrProvider::Xunlei => "手机迅雷",
+                                    XunleiQrProvider::Wechat => "微信",
+                                    XunleiQrProvider::Qq => "手机 QQ",
+                                    XunleiQrProvider::Weibo => "微博",
+                                }
+                            ),
+                        );
+                        ui.add_space(6.0);
+                        if let Some(tex) = &d.xunlei_qr_texture {
+                            ui.vertical_centered(|ui| {
+                                let sized = egui::load::SizedTexture::from_handle(tex);
+                                ui.add(
+                                    egui::Image::new(sized)
+                                        .fit_to_exact_size(egui::vec2(224.0, 224.0)),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(provider.hint())
+                                        .size(11.5)
+                                        .color(t.text_weak),
+                                );
+                            });
+                        } else if d.xunlei_qr_loading {
+                            widgets::loading(ui, &t, "正在由内置登录页生成二维码…");
+                        } else {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(224.0, 224.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(rect, 8, t.bg);
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                format!("{} 二维码\n点击下方刷新获取", provider.title()),
+                                egui::FontId::proportional(12.5),
+                                t.text_weak,
+                            );
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if widgets::secondary_button(ui, &t, "刷新二维码").clicked() {
+                                d.xunlei_qr_png = None;
+                                d.xunlei_qr_texture = None;
+                                d.xunlei_qr_loading = true;
+                                d.xunlei_status =
+                                    format!("正在刷新 {} 二维码…", provider.title());
+                                d.error.clear();
+                                outcome = Some(LoginOutcome::XunleiQrStart);
+                            }
+                            widgets::hint(
+                                ui,
+                                &t,
+                                "二维码过期/被扫后可刷新；也可改用「内置浏览器」手动扫码。",
+                            );
+                        });
+                        widgets::hint(
+                            ui,
+                            &t,
+                            "安全说明：二维码由内置 Chromium 后台运行登录页生成；扫码确认由对应官方 App 完成，本程序不伪造登录请求。",
+                        );
+                    }
+                    (XunleiQrProvider::Xunlei, XunleiMethod::Sms)
+                    | (XunleiQrProvider::Weibo, XunleiMethod::Sms) => {
+                        let label = provider.title();
+                        widgets::hint(
+                            ui,
+                            &t,
+                            &format!(
+                                "{label}手机短信登录：发送验证码由内置 {label} 登录页完成；\n收到短信后回到本页输入验证码即可登录。"
+                            ),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("手机号").size(12.0).color(t.text_weak));
+                        let phone_resp = ui.add(
+                            egui::TextEdit::singleline(&mut d.phone)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("请输入 11 位手机号"),
+                        );
+                        if phone_resp.changed() {
+                            d.xunlei_sms_sent = false;
+                            d.sms_hint.clear();
+                            d.sms_code.clear();
+                            d.sms_resend_at = None;
+                        }
+                        ui.add_space(4.0);
+                        let can_send = phone_valid(&d.phone)
+                            && d.sms_resend_at
+                                .map(|t| {
+                                    t.elapsed() >= std::time::Duration::from_secs(60)
+                                })
+                                .unwrap_or(true);
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(can_send, |ui| {
+                                if widgets::secondary_button(ui, &t, "发送验证码").clicked() {
+                                    d.error.clear();
+                                    d.xunlei_sms_sent = false;
+                                    d.sms_code.clear();
+                                    d.xunlei_status = format!("正在向{label}发送短信验证码…");
+                                    d.sms_resend_at = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(60),
+                                    );
+                                    outcome = Some(LoginOutcome::XunleiSmsSend);
+                                }
+                            });
+                            if let Some(at) = d.sms_resend_at {
+                                let left = 60u64.saturating_sub(at.elapsed().as_secs());
+                                if left > 0 && !d.xunlei_sms_sent {
+                                    widgets::hint(ui, &t, &format!("{left}s 后可重发"));
+                                }
+                            }
+                            if d.xunlei_sms_sent
+                                && widgets::secondary_button(ui, &t, "重新发送").clicked()
+                            {
+                                d.error.clear();
+                                d.xunlei_sms_sent = false;
+                                d.sms_code.clear();
+                                d.xunlei_status = format!("正在重新发送{label}验证码…");
+                                outcome = Some(LoginOutcome::XunleiSmsSend);
+                            }
+                        });
+                        if d.xunlei_sms_sent {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("短信验证码").size(12.0).color(t.text_weak));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut d.sms_code)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("请输入 6 位验证码"),
+                            );
+                            ui.add_space(6.0);
+                            let can_verify = code_valid(&d.sms_code);
+                            ui.add_enabled_ui(can_verify, |ui| {
+                                if widgets::primary_button(ui, &t, "登录").clicked() {
+                                    d.error.clear();
+                                    d.xunlei_status = format!("正在提交{label}短信验证码…");
+                                    outcome = Some(LoginOutcome::XunleiSmsVerify);
+                                }
+                            });
+                            if !can_verify && !d.sms_code.trim().is_empty() {
+                                widgets::error_banner(ui, &t, "验证码应为 4~8 位数字");
+                            }
+                        }
+                        if !d.sms_hint.is_empty() {
+                            ui.add_space(4.0);
+                            widgets::success_banner(ui, &t, &d.sms_hint);
+                        }
+                        widgets::hint(
+                            ui,
+                            &t,
+                            "若提示风控/需要额外验证，请改用「内置浏览器」手动完成。",
+                        );
+                    }
+                    (XunleiQrProvider::Wechat, XunleiMethod::Sms)
+                    | (XunleiQrProvider::Qq, XunleiMethod::Sms) => {
+                        widgets::hint(ui, &t, "该登录方式不支持手机短信，请选择扫码或账号密码。");
+                    }
+                    (_, XunleiMethod::Password) => {
+                        let label = provider.title();
+                        let (hint_title, acct_hint) = match provider {
+                            XunleiQrProvider::Xunlei => (
+                                "迅雷账号密码登录：支持手机号 / 邮箱 / 迅雷账号 + 密码。",
+                                "手机号 / 邮箱 / 迅雷账号",
+                            ),
+                            XunleiQrProvider::Qq => (
+                                "QQ 账号密码登录：支持 QQ 号 / 邮箱 / 手机号 + 密码。",
+                                "QQ 号 / 邮箱 / 手机号",
+                            ),
+                            _ => (
+                                "微博账号密码登录：支持手机号 / 邮箱 + 密码。",
+                                "手机号或邮箱",
+                            ),
+                        };
+                        widgets::hint(
+                            ui,
+                            &t,
+                            &format!("{hint_title}\n提交由内置 {label} 真实登录页完成；若要求滑块/短信/风控校验，请改用「内置浏览器」手动完成。"),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(acct_hint).size(12.0).color(t.text_weak));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut d.xunlei_account)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(acct_hint),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("密码").size(12.0).color(t.text_weak));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut d.xunlei_password)
+                                .desired_width(f32::INFINITY)
+                                .password(true)
+                                .hint_text("请输入密码（仅本次内存使用，不保存）"),
+                        );
+                        ui.add_space(8.0);
+                        let can_submit = !d.xunlei_account.trim().is_empty()
+                            && !d.xunlei_password.is_empty();
+                        ui.add_enabled_ui(can_submit, |ui| {
+                            if widgets::primary_button(
+                                ui,
+                                &t,
+                                &format!("{label}账号密码登录"),
+                            )
+                            .clicked()
+                            {
+                                d.error.clear();
+                                d.xunlei_status = format!("正在向{label}提交账号密码…");
+                                outcome = Some(LoginOutcome::XunleiPassword);
+                            }
+                        });
+                        if !can_submit {
+                            widgets::hint(ui, &t, "请填写账号和密码");
+                        }
+                        widgets::hint(
+                            ui,
+                            &t,
+                            "密码只传给内置 Chromium 中的官方登录页自动填写，不写入日志/不落盘；如页面要求额外验证，请使用「内置浏览器」标签。",
+                        );
+                    }
+                }
+            }
+            LoginTab::Qr if kind == DriveKind::Xunlei => {
+                widgets::hint(
+                    ui,
+                    &t,
+                    "迅雷扫码登录（与光鸭同样式）：选择提供方后，用对应 App 扫描下方二维码并确认；\n二维码由内置迅雷登录页实时生成并显示在本程序内，登录成功后自动导入会话。",
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for p in XunleiQrProvider::all() {
+                        let selected = d.xunlei_qr_provider == p;
+                        if ui
+                            .selectable_label(selected, format!("{} {}", p.icon(), p.title()))
+                            .clicked()
+                            && (d.xunlei_qr_provider != p || d.xunlei_qr_png.is_none())
+                        {
+                            d.xunlei_qr_provider = p;
+                            d.xunlei_qr_png = None;
+                            d.xunlei_qr_texture = None;
+                            d.xunlei_qr_loading = true;
+                            d.xunlei_status = format!("正在获取 {} 二维码…", p.title());
+                            d.error.clear();
+                            outcome = Some(LoginOutcome::XunleiQrStart);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                if let Some(tex) = &d.xunlei_qr_texture {
+                    ui.vertical_centered(|ui| {
+                        let sized = egui::load::SizedTexture::from_handle(tex);
+                        ui.add(
+                            egui::Image::new(sized).fit_to_exact_size(egui::vec2(224.0, 224.0)),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(d.xunlei_qr_provider.hint())
+                                .size(11.5)
+                                .color(t.text_weak),
+                        );
+                    });
+                } else if d.xunlei_qr_loading {
+                    widgets::loading(ui, &t, "正在由内置登录页生成二维码…");
+                } else {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(224.0, 224.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(rect, 8, t.bg);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{} 二维码\n点击下方刷新获取", d.xunlei_qr_provider.title()),
+                        egui::FontId::proportional(12.5),
+                        t.text_weak,
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if widgets::secondary_button(ui, &t, "刷新二维码").clicked() {
+                        d.xunlei_qr_png = None;
+                        d.xunlei_qr_texture = None;
+                        d.xunlei_qr_loading = true;
+                        d.xunlei_status =
+                            format!("正在刷新 {} 二维码…", d.xunlei_qr_provider.title());
+                        d.error.clear();
+                        outcome = Some(LoginOutcome::XunleiQrStart);
+                    }
+                    widgets::hint(ui, &t, "二维码过期/被扫后可点刷新；也可改用「内置浏览器」手动扫码。");
+                });
+                widgets::hint(
+                    ui,
+                    &t,
+                    "安全说明：二维码由内置 Chromium 在后台运行迅雷真实登录页生成；扫码确认由微信/QQ/微博/迅雷 App 完成，本程序不伪造登录请求。",
+                );
+            }
+            LoginTab::Password => {
+                widgets::hint(
+                    ui,
+                    &t,
+                    "迅雷账号密码登录：支持手机号 / 邮箱 / 迅雷账号 + 密码。\n提交由内置迅雷登录页完成（若要求滑块/短信验证/风控校验，请用「内置浏览器」手动完成）。",
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("账号 / 手机号 / 邮箱").size(12.0).color(t.text_weak));
+                ui.add(
+                    egui::TextEdit::singleline(&mut d.xunlei_account)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("请输入手机号 / 邮箱 / 迅雷账号"),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new("密码").size(12.0).color(t.text_weak));
+                ui.add(
+                    egui::TextEdit::singleline(&mut d.xunlei_password)
+                        .desired_width(f32::INFINITY)
+                        .password(true)
+                        .hint_text("请输入密码（仅本次内存使用，不保存）"),
+                );
+                ui.add_space(8.0);
+                let can_submit = !d.xunlei_account.trim().is_empty()
+                    && !d.xunlei_password.is_empty();
+                ui.add_enabled_ui(can_submit, |ui| {
+                    if widgets::primary_button(ui, &t, "账号密码登录").clicked() {
+                        d.error.clear();
+                        d.xunlei_status = "正在提交账号密码…".into();
+                        outcome = Some(LoginOutcome::XunleiPassword);
+                    }
+                });
+                if !can_submit {
+                    widgets::hint(ui, &t, "请填写账号和密码");
+                }
+                widgets::hint(
+                    ui,
+                    &t,
+                    "密码只传给内置 Chromium 的迅雷登录页自动填写，不写入日志/不落盘；如登录页要求额外验证，请改用「内置浏览器」标签。",
+                );
+            }
+            LoginTab::Sms if kind == DriveKind::Xunlei => {
+                widgets::hint(
+                    ui,
+                    &t,
+                    "迅雷短信登录（与光鸭同样式）：发送验证码由内置迅雷登录页完成；\n手机收到验证码后回到本页输入并登录，成功后自动导入。",
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("手机号").size(12.0).color(t.text_weak));
+                let phone_resp = ui.add(
+                    egui::TextEdit::singleline(&mut d.phone)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("请输入 11 位手机号"),
+                );
+                if phone_resp.changed() {
+                    d.xunlei_sms_sent = false;
+                    d.sms_hint.clear();
+                    d.sms_code.clear();
+                    d.sms_resend_at = None;
+                }
+                ui.add_space(4.0);
+                let can_send = phone_valid(&d.phone)
+                    && d.sms_resend_at.map(|t| t.elapsed() >= std::time::Duration::from_secs(60)).unwrap_or(true);
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(can_send, |ui| {
+                        if widgets::secondary_button(ui, &t, "发送验证码").clicked() {
+                            d.error.clear();
+                            d.xunlei_sms_sent = false;
+                            d.sms_code.clear();
+                            d.xunlei_status = "正在向迅雷发送短信验证码…".into();
+                            d.sms_resend_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                            outcome = Some(LoginOutcome::XunleiSmsSend);
+                        }
+                    });
+                    if let Some(at) = d.sms_resend_at {
+                        let left = 60u64.saturating_sub(at.elapsed().as_secs());
+                        if left > 0 && !d.xunlei_sms_sent {
+                            widgets::hint(ui, &t, &format!("{left}s 后可重发"));
+                        }
+                    }
+                    if d.xunlei_sms_sent {
+                        if widgets::secondary_button(ui, &t, "重新发送").clicked() {
+                            d.error.clear();
+                            d.xunlei_sms_sent = false;
+                            d.sms_code.clear();
+                            d.xunlei_status = "正在重新发送验证码…".into();
+                            outcome = Some(LoginOutcome::XunleiSmsSend);
+                        }
+                    }
+                });
+                if d.xunlei_sms_sent {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("短信验证码").size(12.0).color(t.text_weak));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.sms_code)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("请输入 6 位验证码"),
+                    );
+                    ui.add_space(6.0);
+                    let can_verify = code_valid(&d.sms_code);
+                    ui.add_enabled_ui(can_verify, |ui| {
+                        if widgets::primary_button(ui, &t, "登录").clicked() {
+                            d.error.clear();
+                            d.xunlei_status = "正在提交短信验证码…".into();
+                            outcome = Some(LoginOutcome::XunleiSmsVerify);
+                        }
+                    });
+                    if !can_verify && !d.sms_code.trim().is_empty() {
+                        widgets::error_banner(ui, &t, "验证码应为 4~8 位数字");
+                    }
+                }
+                if !d.sms_hint.is_empty() {
+                    ui.add_space(4.0);
+                    widgets::success_banner(ui, &t, &d.sms_hint);
+                }
+                widgets::hint(
+                    ui,
+                    &t,
+                    "短信发送与验证失败原因（如风控/需验证码校验）会显示在上方；也可改用「内置浏览器」手动完成。",
+                );
+            }
             LoginTab::Qr => {
                 if d.qr.is_none() {
                     widgets::hint(ui, &t, "正在向网盘申请登录二维码…");
@@ -512,6 +1030,39 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                     if widgets::secondary_button(ui, &t, "取消内置登录").clicked() {
                         outcome = Some(LoginOutcome::CancelBrowser);
                     }
+                } else if kind == DriveKind::Xunlei {
+                    // 迅雷：显式列出 手机 / 账号密码 / 微信 / QQ / 迅雷App扫码 入口；
+                    // 选择后打开内置窗口并由 CDP 自动定位到该方式（见 browser_login::xunlei_prepare_login）。
+                    ui.label(
+                        RichText::new("选择迅雷登录方式（在随后打开的内置窗口里完成操作）")
+                            .size(12.5)
+                            .color(t.text),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (mode, icon, label) in [
+                            (XunleiLoginMode::Phone, "📱", "手机验证码登录"),
+                            (XunleiLoginMode::Password, "🔑", "账号密码登录"),
+                            (XunleiLoginMode::Wechat, "💬", "微信扫码登录"),
+                            (XunleiLoginMode::Qq, "🐧", "QQ 扫码登录"),
+                            (XunleiLoginMode::Qr, "📷", "迅雷 App 扫码"),
+                            (XunleiLoginMode::Auto, "🌐", "内置浏览器（自选）"),
+                        ] {
+                            let selected = d.xunlei_mode == mode;
+                            let text = format!("{icon} {label}");
+                            if ui.selectable_label(selected, text).clicked() {
+                                d.xunlei_mode = mode;
+                                d.error.clear();
+                                outcome = Some(LoginOutcome::StartBrowser);
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    widgets::hint(
+                        ui,
+                        &t,
+                        "点选一种方式 → 内置窗口自动定位到对应登录页（手机/账号密码在窗口内填写；微信/QQ 用手机扫码授权；迅雷App扫码用手机迅雷）。成功后自动导入会话，无需复制 Token。",
+                    );
                 } else if widgets::primary_button(ui, &t, browser_button_label()).clicked() {
                     outcome = Some(LoginOutcome::StartBrowser);
                 }
@@ -524,7 +1075,7 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                     widgets::hint(ui, &t, &d.browser_status);
                 }
                 ui.add_space(6.0);
-                widgets::hint(ui, &t, browser_footer_hint());
+                widgets::hint(ui, &t, browser_footer_hint(kind));
             }
             LoginTab::Token => {
                 let token_hint = match kind {
@@ -562,9 +1113,15 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                     widgets::error_banner(ui, &t, "令牌为空或只有空白字符");
                 }
             }
+            // 非迅雷网盘不会进入这四个分类；防御性兜底避免 exhaustive 编译错误。
+            LoginTab::Xunlei | LoginTab::Wechat | LoginTab::Qq | LoginTab::Weibo => {}
 
         }
 
+        if !d.xunlei_status.is_empty() && kind == DriveKind::Xunlei {
+            ui.add_space(6.0);
+            widgets::hint(ui, &t, &d.xunlei_status);
+        }
         if !d.error.is_empty() {
             ui.add_space(8.0);
             widgets::error_banner(ui, &t, &d.error);
@@ -643,9 +1200,89 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
             }
             LoginOutcome::StartBrowser => {
                 d.browser_busy = true;
-                d.browser_status = "正在启动浏览器…".into();
+                d.browser_status = if kind == DriveKind::Xunlei {
+                    "正在打开内置浏览器（可手动选择手机/密码/微信/QQ/扫码）…".into()
+                } else {
+                    "正在启动浏览器…".into()
+                };
                 d.error.clear();
-                app.start_browser_login(&d.drive);
+                if kind == DriveKind::Xunlei {
+                    // 内置浏览器是手动兜底；关闭类光鸭界面在后台跑的离屏会话，避免两个 Chromium。
+                    app.close_xunlei_session();
+                }
+                let mode = if kind == DriveKind::Xunlei {
+                    XunleiLoginMode::Auto
+                } else {
+                    d.xunlei_mode
+                };
+                app.start_browser_login(&d.drive, mode);
+            }
+            LoginOutcome::XunleiQrStart => {
+                d.xunlei_qr_loading = true;
+                d.xunlei_qr_png = None;
+                d.xunlei_qr_texture = None;
+                d.xunlei_status = format!(
+                    "正在获取 {} 二维码…",
+                    d.xunlei_qr_provider.title()
+                );
+                d.error.clear();
+                app.start_xunlei_qr(&d.drive, d.xunlei_qr_provider);
+            }
+            LoginOutcome::XunleiPassword => {
+                let account = d.xunlei_account.trim().to_string();
+                let password = d.xunlei_password.clone();
+                if account.is_empty() || password.is_empty() {
+                    d.error = "请填写账号和密码".into();
+                } else {
+                    d.error.clear();
+                    d.xunlei_status = format!(
+                        "正在向{}登录页提交账号密码…",
+                        d.xunlei_qr_provider.title()
+                    );
+                    app.send_xunlei_cmd(
+                        &d.drive,
+                        XunleiCmd::StartPassword {
+                            provider: d.xunlei_qr_provider,
+                            account,
+                            password,
+                        },
+                    );
+                }
+            }
+            LoginOutcome::XunleiSmsSend => {
+                let phone = d.phone.trim().to_string();
+                if !phone_valid(&phone) {
+                    d.error = "手机号格式不对：请输入 11 位手机号（如 13800000000）".into();
+                    d.sms_resend_at = None;
+                } else {
+                    d.error.clear();
+                    d.xunlei_sms_sent = false;
+                    d.sms_hint.clear();
+                    d.xunlei_status = format!("正在向{}发送短信验证码…", d.xunlei_qr_provider.title());
+                    app.send_xunlei_cmd(
+                        &d.drive,
+                        XunleiCmd::StartSms {
+                            provider: d.xunlei_qr_provider,
+                            phone,
+                        },
+                    );
+                }
+            }
+            LoginOutcome::XunleiSmsVerify => {
+                let code = d.sms_code.trim().to_string();
+                if !code_valid(&code) {
+                    d.error = "验证码应为 4~8 位数字".into();
+                } else {
+                    d.error.clear();
+                    d.xunlei_status = format!("正在提交{}短信验证码…", d.xunlei_qr_provider.title());
+                    app.send_xunlei_cmd(
+                        &d.drive,
+                        XunleiCmd::SubmitSms {
+                            provider: d.xunlei_qr_provider,
+                            code,
+                        },
+                    );
+                }
             }
             LoginOutcome::CancelBrowser => {
                 app.cancel_browser_login();
@@ -679,6 +1316,7 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
         if d.browser_busy {
             app.cancel_browser_login();
         }
+        app.close_xunlei_session();
         return false;
     }
     true
@@ -693,6 +1331,13 @@ enum LoginOutcome {
     SaveQr,
     StartBrowser,
     CancelBrowser,
+    /// 迅雷扫码（迅雷 App / 微信 / QQ / 微博）：后台离屏 Chromium 生成二维码，App 内显示。
+    XunleiQrStart,
+    /// 迅雷账号密码：内置登录页代填并提交。
+    XunleiPassword,
+    /// 迅雷短信：发送验证码 / 提交验证码。
+    XunleiSmsSend,
+    XunleiSmsVerify,
 }
 
 // ───────────── 登录方式差异化的纯逻辑（可单测） ─────────────
@@ -1591,7 +2236,8 @@ fn account_details(
 
 // ───────────── 内置登录浏览器文案 ─────────────
 
-fn browser_tab_label() -> &'static str {
+fn browser_tab_label(kind: DriveKind) -> &'static str {
+    let _ = kind;
     "🌐 内置浏览器"
 }
 
@@ -1603,9 +2249,10 @@ fn browser_tab_hint(kind: DriveKind) -> &'static str {
              无需手工复制，也不需要额外安装浏览器。"
         }
         DriveKind::Xunlei => {
-            "迅雷没有 Cookie 登录通道：内置窗口会打开 pan.xunlei.com，\n\
-             在窗口里完成登录（扫码 / 手机号 / 密码）后自动导入 localStorage 登录态，\n\
-             无需手工复制。也可在「令牌」页粘贴整段 localStorage JSON 或 refresh_token。"
+            "迅雷没有 Cookie 登录通道：内置窗口会打开 pan.xunlei.com 登录页，\n\
+             并自动定位到所选入口（手机验证码 / 账号密码 / 微信 / QQ / 迅雷App扫码）。\n\
+             在窗口里完成操作后自动导入 localStorage 登录态，无需手工复制。\n\
+             也可在「令牌」页粘贴整段 localStorage JSON 或 refresh_token。"
         }
         _ => {
             "百度/夸克「短信登录」在网页风控组件里，纯接口走不通。\n\
@@ -1624,7 +2271,15 @@ fn browser_button_label() -> &'static str {
     "🌐 打开内置登录窗口"
 }
 
-fn browser_footer_hint() -> &'static str {
-    "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
-     如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」标签手动导入。"
+fn browser_footer_hint(kind: DriveKind) -> &'static str {
+    match kind {
+        DriveKind::Xunlei => {
+            "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
+             如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「令牌」页粘贴登录态。"
+        }
+        _ => {
+            "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
+             如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」标签手动导入。"
+        }
+    }
 }

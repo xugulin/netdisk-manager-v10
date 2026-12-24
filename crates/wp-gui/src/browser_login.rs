@@ -14,6 +14,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,6 +39,60 @@ pub enum BrowserLoginEvent {
 
 /// 状态回调：由 GUI 传一个把事件塞进 Event 通道的闭包。
 pub type Sink = Box<dyn Fn(BrowserLoginEvent) + Send + 'static>;
+
+/// 迅雷登录入口（内置浏览器自动定位到对应登录方式；用户只需在窗口内完成验证码/密码/扫码）。
+///
+/// 逆向得到的入口（2026-12-24，页面版本 `202612070257`）：
+/// - 登录页 `https://pan.xunlei.com/login/` 内嵌 iframe
+///   `https://i.xunlei.com/center/account/personal/auth/?ui_client_id=Xqp0kJBXWhwaTpB6&redirect_uri=...`；
+/// - 手机/账号密码：iframe 内 `.xluweb-login-tabs__item`（“手机验证登录”/“账号密码登录”）；
+/// - 迅雷 App 扫码：`.xluweb-login-change__code`（“扫码登录”）；
+/// - 微信：`li.xluweb-login-way__item` 内的 `.xlucommon-login-icon-wechat` → `/v1/auth/provider/uri`
+///   → `open.weixin.qq.com/connect/qrconnect`；
+/// - QQ：`.xlucommon-login-icon-qq` → `graph.qq.com/oauth2.0/show`；
+/// - 协议复选框：`.xlucommon-login-checkbox`（点击微信/QQ 前需先勾选）。
+/// 第三方 OAuth、账号密码与短信验证码都由迅雷/腾讯/微信页面自己处理，本程序只负责打开正确入口并
+/// 在登录成功后从 localStorage 捕获 `credentials_Xqp0kJBXWhwaTpB6`；不伪造登录请求/验证码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum XunleiLoginMode {
+    /// 手机验证码登录（默认）
+    #[default]
+    Phone,
+    /// 账号密码登录（手机号/邮箱/账号 + 密码）
+    Password,
+    /// 微信扫码授权登录
+    Wechat,
+    /// QQ 扫码授权登录
+    Qq,
+    /// 迅雷 App 扫码登录
+    Qr,
+    /// 不自动定位（旧的内置浏览器行为，由用户在窗口里自选）
+    Auto,
+}
+
+impl XunleiLoginMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            XunleiLoginMode::Phone => "phone",
+            XunleiLoginMode::Password => "password",
+            XunleiLoginMode::Wechat => "wechat",
+            XunleiLoginMode::Qq => "qq",
+            XunleiLoginMode::Qr => "qr",
+            XunleiLoginMode::Auto => "auto",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            XunleiLoginMode::Phone => "手机验证码登录",
+            XunleiLoginMode::Password => "账号密码登录",
+            XunleiLoginMode::Wechat => "微信扫码登录",
+            XunleiLoginMode::Qq => "QQ 扫码登录",
+            XunleiLoginMode::Qr => "迅雷 App 扫码登录",
+            XunleiLoginMode::Auto => "内置浏览器（自选方式）",
+        }
+    }
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -297,6 +352,940 @@ fn click_login_button(ws_url: &str) -> std::result::Result<String, String> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string())
+}
+
+/// 迅雷登录页自动定位：在内嵌 `i.xunlei.com/.../auth` iframe 里选择 手机/账号密码/扫码/微信/QQ。
+///
+/// 返回 `not-ready` / `need-form` 表示页面还在加载或刚从扫码切回表单，调用方下一轮重试；
+/// 其余结果（`phone-selected`/`password-selected`/`wechat-clicked`/`qq-clicked`/`qr-clicked`/`qr-ready`）
+/// 表示入口已定位/点击，之后由用户在页面内完成验证码/密码/扫码授权，本程序只轮询 localStorage。
+const XUNLEI_PREPARE_JS: &str = r#"
+(function(mode){
+  var tabs = Array.prototype.slice.call(document.querySelectorAll('.xluweb-login-tabs__item'));
+  var toggle = document.querySelector('.xluweb-login-change__code');
+  var chk = document.querySelector('.xlucommon-login-checkbox');
+  if (mode === 'auto') return 'auto';
+  if (mode === 'qr') {
+    if (tabs.length && toggle) { toggle.click(); return 'qr-clicked'; }
+    return tabs.length ? 'qr-ready' : 'not-ready';
+  }
+  if (!tabs.length) {
+    if (toggle) { toggle.click(); return 'need-form'; }
+    return 'not-ready';
+  }
+  if (mode === 'wechat' || mode === 'qq') {
+    if (chk && !chk.checked) chk.click();
+    var items = Array.prototype.slice.call(document.querySelectorAll('li.xluweb-login-way__item'));
+    var li = items.filter(function(x){ return !!x.querySelector('.xlucommon-login-icon-' + mode); })[0];
+    if (!li) return 'no-social';
+    li.click();
+    return mode + '-clicked';
+  }
+  var want = mode === 'password' ? '账号密码' : '手机';
+  var tab = tabs.filter(function(x){ return (x.innerText || '').indexOf(want) >= 0; })[0];
+  if (!tab) return 'no-tab';
+  if ((tab.className || '').indexOf('is-active') < 0) tab.click();
+  if (chk && !chk.checked) chk.click();
+  setTimeout(function(){
+    var inp = document.querySelector('.xluweb-login-tabs__content input');
+    if (inp) inp.focus();
+  }, 80);
+  return mode + '-selected';
+})(__MODE__)
+"#;
+
+fn find_frame_id(tree: &Value, needle: &str) -> Option<String> {
+    if let Some(frame) = tree.get("frame") {
+        let url = frame.get("url").and_then(Value::as_str).unwrap_or("");
+        if url.contains(needle) {
+            return frame.get("id").and_then(Value::as_str).map(str::to_string);
+        }
+    }
+    if let Some(children) = tree.get("childFrames").and_then(Value::as_array) {
+        for child in children {
+            if let Some(id) = find_frame_id(child, needle) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// 在迅雷登录 iframe 里执行入口定位；`Ok(false)` = 页面还没准备好（可重试），`Ok(true)` = 已定位/已点击。
+fn xunlei_prepare_login(
+    ws_url: &str,
+    mode: XunleiLoginMode,
+) -> std::result::Result<bool, String> {
+    if mode == XunleiLoginMode::Auto {
+        return Ok(true);
+    }
+    let mut ws = ws_connect(ws_url)?;
+    let tree = cdp_call(&mut ws, 1, "Page.getFrameTree", json!({}))?;
+    let Some(frame_id) = find_frame_id(
+        tree.get("frameTree").unwrap_or(&Value::Null),
+        "i.xunlei.com/center/account/personal/auth",
+    ) else {
+        return Ok(false);
+    };
+    let ctx_res = cdp_call(
+        &mut ws,
+        2,
+        "Page.createIsolatedWorld",
+        json!({"frameId": frame_id, "worldName": "wp-xunlei-login", "grantUniveralAccess": true}),
+    )?;
+    let Some(ctx) = ctx_res.get("executionContextId").and_then(Value::as_u64) else {
+        return Ok(false);
+    };
+    let expr = XUNLEI_PREPARE_JS.replace("__MODE__", &json!(mode.key()).to_string());
+    let v = cdp_call(
+        &mut ws,
+        3,
+        "Runtime.evaluate",
+        json!({"expression": expr, "contextId": ctx, "returnByValue": true,
+               "userGesture": true, "awaitPromise": true}),
+    )?;
+    let res = v
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if let Some(ex) = v.get("exceptionDetails") {
+        return Err(format!("迅雷登录入口定位异常：{}", ex.to_string().chars().take(240).collect::<String>()));
+    }
+    match res.as_str() {
+        "not-ready" | "need-form" | "no-social" | "no-tab" | "" => Ok(false),
+        _ => {
+            wp_core::log_info!(
+                "界面",
+                "迅雷登录入口已定位：{}（{}）",
+                mode.title(),
+                res
+            );
+            Ok(true)
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 迅雷“类光鸭”登录界面后端：内置 Chromium 在后台跑真实登录页，App 内显示二维码/
+// 接收账号密码与短信表单；不伪造登录请求，全部由迅雷/微信/QQ/微博页面完成。
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// 迅雷扫码登录的提供方（登录页上的四种入口）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum XunleiQrProvider {
+    /// 手机迅雷 App 扫码
+    #[default]
+    Xunlei,
+    Wechat,
+    Qq,
+    Weibo,
+}
+
+impl XunleiQrProvider {
+    pub fn key(self) -> &'static str {
+        match self {
+            XunleiQrProvider::Xunlei => "xunlei",
+            XunleiQrProvider::Wechat => "wechat",
+            XunleiQrProvider::Qq => "qq",
+            XunleiQrProvider::Weibo => "weibo",
+        }
+    }
+    pub fn title(self) -> &'static str {
+        match self {
+            XunleiQrProvider::Xunlei => "迅雷 App",
+            XunleiQrProvider::Wechat => "微信",
+            XunleiQrProvider::Qq => "QQ",
+            XunleiQrProvider::Weibo => "微博",
+        }
+    }
+    pub fn icon(self) -> &'static str {
+        match self {
+            XunleiQrProvider::Xunlei => "⚡",
+            XunleiQrProvider::Wechat => "💬",
+            XunleiQrProvider::Qq => "🐧",
+            XunleiQrProvider::Weibo => "🌐",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            XunleiQrProvider::Xunlei => "打开手机迅雷 → 扫一扫，扫描上方二维码登录",
+            XunleiQrProvider::Wechat => "打开微信 → 扫一扫，扫描上方二维码并确认授权",
+            XunleiQrProvider::Qq => "打开手机 QQ → 扫一扫，扫描上方二维码并确认授权",
+            XunleiQrProvider::Weibo => "打开微博 → 扫一扫，扫描上方二维码并确认授权",
+        }
+    }
+    pub fn all() -> [XunleiQrProvider; 4] {
+        [
+            XunleiQrProvider::Xunlei,
+            XunleiQrProvider::Wechat,
+            XunleiQrProvider::Qq,
+            XunleiQrProvider::Weibo,
+        ]
+    }
+}
+
+/// 发送给后台迅雷登录服务的命令。
+#[derive(Debug, Clone)]
+pub enum XunleiCmd {
+    StartQr { provider: XunleiQrProvider },
+    /// 账号密码登录：迅雷（provider=Xunlei）、QQ（Qq）、微博（Weibo）。
+    StartPassword { provider: XunleiQrProvider, account: String, password: String },
+    /// 手机短信：迅雷（Xunlei）或微博（Weibo）。
+    StartSms { provider: XunleiQrProvider, phone: String },
+    SubmitSms { provider: XunleiQrProvider, code: String },
+    Close,
+}
+
+/// 后台迅雷登录服务回传的事件（App 转到界面状态）。
+#[derive(Debug, Clone)]
+pub enum XunleiEvent {
+    Status(String),
+    Qr { provider: XunleiQrProvider, png: Vec<u8> },
+    SmsSent(String),
+    Error(String),
+    Tokens(String),
+}
+
+pub type XunleiSink = Box<dyn Fn(XunleiEvent) + Send + 'static>;
+
+fn xunlei_eval(ws_url: &str, needle: Option<&str>, expr: &str) -> std::result::Result<String, String> {
+    let mut ws = ws_connect(ws_url)?;
+    let params = if let Some(needle) = needle {
+        let tree = cdp_call(&mut ws, 1, "Page.getFrameTree", json!({}))?;
+        let Some(fid) = find_frame_id(tree.get("frameTree").unwrap_or(&Value::Null), needle) else {
+            return Err("not-ready".into());
+        };
+        let ctx_res = cdp_call(
+            &mut ws,
+            2,
+            "Page.createIsolatedWorld",
+            json!({"frameId": fid, "worldName": "wp-xunlei-live", "grantUniveralAccess": true}),
+        )?;
+        let Some(ctx) = ctx_res.get("executionContextId").and_then(Value::as_u64) else {
+            return Err("not-ready".into());
+        };
+        json!({"expression": expr, "contextId": ctx, "returnByValue": true,
+               "awaitPromise": true, "userGesture": true})
+    } else {
+        json!({"expression": expr, "returnByValue": true, "awaitPromise": true, "userGesture": true})
+    };
+    let v = cdp_call(&mut ws, 3, "Runtime.evaluate", params)?;
+    if let Some(ex) = v.get("exceptionDetails") {
+        return Err(format!(
+            "页面脚本异常：{}",
+            ex.to_string().chars().take(240).collect::<String>()
+        ));
+    }
+    Ok(v.get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string())
+}
+
+fn xunlei_eval_auth(ws_url: &str, expr: &str) -> std::result::Result<String, String> {
+    xunlei_eval(
+        ws_url,
+        Some("i.xunlei.com/center/account/personal/auth"),
+        expr,
+    )
+}
+
+fn xunlei_eval_top(ws_url: &str, expr: &str) -> std::result::Result<String, String> {
+    xunlei_eval(ws_url, None, expr)
+}
+
+fn xunlei_wait_ready(ws_url: &str, secs: u64) -> std::result::Result<(), String> {
+    let started = Instant::now();
+    loop {
+        if let Ok(v) = xunlei_eval_auth(
+            ws_url,
+            "(function(){return (document.querySelector('.xluweb-login-tabs__item')||document.querySelector('.xluweb-login-change__code'))?'ready':'wait';})()",
+        ) {
+            if v == "ready" {
+                return Ok(());
+            }
+        }
+        if started.elapsed() > Duration::from_secs(secs) {
+            return Err("等待迅雷登录页加载超时（页面可能改版/网络慢）".into());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn parse_rect(s: &str) -> Option<(f64, f64, f64, f64)> {
+    let v: Vec<f64> = serde_json::from_str(s).ok()?;
+    if v.len() == 4 && v[2] >= 40.0 && v[3] >= 40.0 {
+        Some((v[0], v[1], v[2], v[3]))
+    } else {
+        None
+    }
+}
+
+fn xunlei_qr_rect(
+    ws_url: &str,
+    provider: XunleiQrProvider,
+) -> std::result::Result<Option<(f64, f64, f64, f64)>, String> {
+    match provider {
+        XunleiQrProvider::Xunlei => Ok(None),
+        XunleiQrProvider::Wechat => {
+            let v = xunlei_eval_top(
+                ws_url,
+                "(function(){var e=document.querySelector('img.js_qrcode_img');if(!e)return '';var r=e.getBoundingClientRect();if(r.width<80||r.height<80)return '';return JSON.stringify([r.x,r.y,r.width,r.height]);})()",
+            )?;
+            Ok(parse_rect(&v))
+        }
+        XunleiQrProvider::Weibo => {
+            let v = xunlei_eval_top(
+                ws_url,
+                "(function(){var a=Array.prototype.slice.call(document.querySelectorAll('img'));var e=a.filter(function(x){var r=x.getBoundingClientRect();var s=x.src||'';return r.width>=100&&r.width<=300&&Math.abs(r.width-r.height)<8&&x.complete&&x.naturalWidth>0&&(s.indexOf('qrcode')>=0||s.indexOf('qr')>=0);})[0];if(!e)return '';var r=e.getBoundingClientRect();return JSON.stringify([r.x,r.y,r.width,r.height]);})()",
+            )?;
+            Ok(parse_rect(&v))
+        }
+        XunleiQrProvider::Qq => {
+            // QQ 登录页把二维码放在 xui.ptlogin2.qq.com 子 iframe 里：父页面 iframe 坐标 + 子帧内坐标。
+            let top = xunlei_eval_top(
+                ws_url,
+                "(function(){var fs=Array.prototype.slice.call(document.querySelectorAll('iframe'));var f=fs.filter(function(x){return (x.src||'').indexOf('xui.ptlogin2.qq.com')>=0;})[0];if(!f)return '';var r=f.getBoundingClientRect();return JSON.stringify([r.x,r.y,r.width,r.height]);})()",
+            )
+            .unwrap_or_default();
+            let Some(t) = parse_rect(&top) else {
+                return Ok(None);
+            };
+            let inner = xunlei_eval(
+                ws_url,
+                Some("xui.ptlogin2.qq.com"),
+                "(function(){var e=document.querySelector('img.qrImg')||document.querySelector('.qrImg');if(!e)return '';var r=e.getBoundingClientRect();if(r.width<50)return '';return JSON.stringify([r.x,r.y,r.width,r.height]);})()",
+            )
+            .unwrap_or_default();
+            let Some(q) = parse_rect(&inner) else {
+                return Ok(None);
+            };
+            Ok(Some((t.0 + q.0, t.1 + q.1, q.2, q.3)))
+        }
+    }
+}
+
+fn xunlei_capture_clip(
+    ws_url: &str,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> std::result::Result<Vec<u8>, String> {
+    let mut ws = ws_connect(ws_url)?;
+    let v = cdp_call(
+        &mut ws,
+        1,
+        "Page.captureScreenshot",
+        json!({"format": "png", "clip": {"x": x, "y": y, "width": w, "height": h, "scale": 2.0}}),
+    )?;
+    let data = v
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "二维码截图无数据".to_string())?;
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| format!("二维码截图解码失败：{e}"))
+}
+
+fn xunlei_read_tip(ws_url: &str) -> String {
+    xunlei_eval_auth(
+        ws_url,
+        "(function(){var a=[];document.querySelectorAll('[class*=error],[class*=Error],[class*=toast],[class*=Toast],[class*=tip]').forEach(function(e){var t=(e.innerText||'').trim();if(t&&t.length<180&&a.indexOf(t)<0)a.push(t);});return a.join(' | ').slice(0,360);})()",
+    )
+    .unwrap_or_default()
+}
+
+fn xunlei_read_top_tip(ws_url: &str) -> String {
+    xunlei_eval_top(
+        ws_url,
+        "(function(){var a=[];document.querySelectorAll('[class*=error],[class*=Error],[class*=err],[class*=tip]').forEach(function(e){var t=(e.innerText||'').trim();if(t&&t.length<180&&t.indexOf('扫描二维码登录')<0&&a.indexOf(t)<0)a.push(t);});return a.join(' | ').slice(0,360);})()",
+    )
+    .unwrap_or_default()
+}
+
+fn xunlei_click_social(ws_url: &str, icon: &str) -> std::result::Result<(), String> {
+    // 先点协议复选框；若弹出「同意…确定/取消」确认框，等它出现后点确定；再点社交登录入口。
+    let _ = xunlei_eval_auth(
+        ws_url,
+        "(function(){var chk=document.querySelector('.xlucommon-login-checkbox');if(chk&&!chk.checked)chk.click();return 'ok';})()",
+    );
+    std::thread::sleep(Duration::from_millis(550));
+    let _ = xunlei_eval_auth(
+        ws_url,
+        "(function(){var a=Array.prototype.slice.call(document.querySelectorAll('button,span,div,a')).filter(function(e){return (e.innerText||'').trim()==='确定'&&e.getBoundingClientRect().width>0;})[0];if(a)a.click();return 'ok';})()",
+    );
+    std::thread::sleep(Duration::from_millis(450));
+    let js = r#"(function(){
+      var li=Array.prototype.slice.call(document.querySelectorAll('li.xluweb-login-way__item')).filter(function(x){return !!x.querySelector('.xlucommon-login-icon-__ICON__');})[0];
+      if(!li)return 'no';
+      li.click();
+      var i=li.querySelector('i'); if(i)i.click();
+      return 'clicked';
+    })()"#
+        .replace("__ICON__", icon);
+    let r = xunlei_eval_auth(ws_url, &js)?;
+    if r != "clicked" {
+        return Err(format!("未找到第三方登录入口（{icon}）；页面可能改版"));
+    }
+    Ok(())
+}
+
+fn xunlei_wait_url(ws_url: &str, needle: &str, secs: u64) -> std::result::Result<(), String> {
+    let started = Instant::now();
+    loop {
+        let u = xunlei_eval_top(ws_url, "location.href").unwrap_or_default();
+        if u.contains(needle) {
+            return Ok(());
+        }
+        if started.elapsed() > Duration::from_secs(secs) {
+            return Err(format!("等待登录页跳转到 {needle} 超时"));
+        }
+        std::thread::sleep(Duration::from_millis(350));
+    }
+}
+
+/// 微博：迅雷 OAuth 页先点「普通登录」进入 passport.weibo.com（用户确认可用的入口），
+/// passport 页左侧为扫码、上方为「验证码登录 / 账号登录」。返回后由各方式继续操作。
+fn xunlei_enter_weibo_passport(ws_url: &str) -> std::result::Result<(), String> {
+    let started = Instant::now();
+    loop {
+        let u = xunlei_eval_top(ws_url, "location.href").unwrap_or_default();
+        if u.contains("passport.weibo.com") {
+            return Ok(());
+        }
+        let _ = xunlei_eval_top(
+            ws_url,
+            "(function(){var a=Array.prototype.slice.call(document.querySelectorAll('a,button,span,div')).filter(function(e){return (e.innerText||'').trim()==='普通登录';})[0];if(a){a.click();return 'ok';}return '';})()",
+        );
+        if started.elapsed() > Duration::from_secs(15) {
+            return Err("微博登录页未出现「普通登录」入口（可能被风控或页面改版）".into());
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+fn weibo_select_tab(ws_url: &str, tab: &str) -> std::result::Result<(), String> {
+    let tag = json!(tab);
+    let js = format!(
+        "(function(){{var a=Array.prototype.slice.call(document.querySelectorAll('a,button,span,div')).filter(function(e){{return (e.innerText||'').trim()==={tag};}})[0];if(!a)return 'no';a.click();return 'ok';}})()"
+    );
+    let r = xunlei_eval_top(ws_url, &js)?;
+    if r != "ok" {
+        return Err(format!("微博登录页未找到「{tab}」入口"));
+    }
+    std::thread::sleep(Duration::from_millis(450));
+    Ok(())
+}
+
+fn weibo_start_password(ws_url: &str, account: &str, password: &str) -> std::result::Result<(), String> {
+    navigate_page(ws_url, "https://pan.xunlei.com/login/")?;
+    xunlei_wait_ready(ws_url, 18)?;
+    xunlei_click_social(ws_url, "weibo")?;
+    xunlei_wait_url(ws_url, "weibo.com", 15)?;
+    xunlei_enter_weibo_passport(ws_url)?;
+    weibo_select_tab(ws_url, "账号登录")?;
+    let js = format!(
+        "(function(){{{setv}var a=Array.prototype.slice.call(document.querySelectorAll('input'));var u=a.filter(function(x){{return x.placeholder==='手机号或邮箱'&&x.getBoundingClientRect().width>0;}})[0];var p=a.filter(function(x){{return x.type==='password'&&x.getBoundingClientRect().width>0;}})[0];if(!u||!p)return 'no-inputs';setv(u,{account});setv(p,{password});var b=Array.prototype.slice.call(document.querySelectorAll('button')).filter(function(x){{return (x.innerText||'').trim()==='登录'&&x.getBoundingClientRect().width>0;}})[0];if(!b)return 'no-btn';b.click();return 'submitted';}})()",
+        setv = XUNLEI_SET_VALUE_JS,
+        account = json!(account),
+        password = json!(password),
+    );
+    let r = xunlei_eval_top(ws_url, &js)?;
+    if r != "submitted" {
+        return Err(format!("微博账号登录表单未就绪（{r}）"));
+    }
+    Ok(())
+}
+
+fn weibo_start_sms(ws_url: &str, phone: &str) -> std::result::Result<(), String> {
+    navigate_page(ws_url, "https://pan.xunlei.com/login/")?;
+    xunlei_wait_ready(ws_url, 18)?;
+    xunlei_click_social(ws_url, "weibo")?;
+    xunlei_wait_url(ws_url, "weibo.com", 15)?;
+    xunlei_enter_weibo_passport(ws_url)?;
+    weibo_select_tab(ws_url, "验证码登录")?;
+    let js = format!(
+        "(function(){{{setv}var a=Array.prototype.slice.call(document.querySelectorAll('input'));var u=a.filter(function(x){{return x.placeholder==='手机号'&&x.getBoundingClientRect().width>0;}})[0];if(!u)return 'no-inputs';setv(u,{phone});var b=Array.prototype.slice.call(document.querySelectorAll('a,button,div,span')).filter(function(x){{return (x.innerText||'').trim()==='获取验证码'&&x.getBoundingClientRect().width>0;}})[0];if(!b)return 'no-code';b.click();return 'sent';}})()",
+        setv = XUNLEI_SET_VALUE_JS,
+        phone = json!(phone),
+    );
+    let r = xunlei_eval_top(ws_url, &js)?;
+    if r != "sent" {
+        return Err(format!("微博短信验证码表单未就绪（{r}）"));
+    }
+    Ok(())
+}
+
+fn weibo_submit_sms(ws_url: &str, code: &str) -> std::result::Result<(), String> {
+    let js = format!(
+        "(function(){{{setv}var a=Array.prototype.slice.call(document.querySelectorAll('input'));var c=a.filter(function(x){{return x.placeholder==='验证码'&&x.getBoundingClientRect().width>0;}})[0];if(!c)return 'no-inputs';setv(c,{code});var b=Array.prototype.slice.call(document.querySelectorAll('button,a,div')).filter(function(x){{var t=(x.innerText||'').trim();return (t==='登录/注册'||t==='登录')&&x.getBoundingClientRect().width>0;}})[0];if(!b)return 'no-btn';b.click();return 'submitted';}})()",
+        setv = XUNLEI_SET_VALUE_JS,
+        code = json!(code),
+    );
+    let r = xunlei_eval_top(ws_url, &js)?;
+    if r != "submitted" {
+        return Err(format!("微博短信登录表单未就绪（{r}）"));
+    }
+    Ok(())
+}
+
+fn qq_start_password(ws_url: &str, account: &str, password: &str) -> std::result::Result<(), String> {
+    navigate_page(ws_url, "https://pan.xunlei.com/login/")?;
+    xunlei_wait_ready(ws_url, 18)?;
+    xunlei_click_social(ws_url, "qq")?;
+    xunlei_wait_url(ws_url, "graph.qq.com", 15)?;
+    // QQ 密码表单在 xui.ptlogin2.qq.com 子 iframe 里；点「密码登录」切换。
+    let needle = "xui.ptlogin2.qq.com";
+    let started = Instant::now();
+    loop {
+        if let Ok(r) = xunlei_eval(
+            ws_url,
+            Some(needle),
+            "(function(){var e=document.getElementById('switcher_plogin');if(!e)return 'no';e.click();return 'ok';})()",
+        ) {
+            if r == "ok" {
+                break;
+            }
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            return Err("QQ 密码登录入口未出现（页面可能改版）".into());
+        }
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    let js = format!(
+        "(function(){{{setv}var u=document.getElementById('u');var p=document.getElementById('p');if(!u||!p||u.getBoundingClientRect().width<10)return 'no-inputs';setv(u,{account});setv(p,{password});var b=document.getElementById('login_button');if(!b)return 'no-btn';b.click();return 'submitted';}})()",
+        setv = XUNLEI_SET_VALUE_JS,
+        account = json!(account),
+        password = json!(password),
+    );
+    let r = xunlei_eval(ws_url, Some(needle), &js)?;
+    if r != "submitted" {
+        return Err(format!("QQ 密码登录表单未就绪（{r}）"));
+    }
+    Ok(())
+}
+
+fn xunlei_read_any_tip(ws_url: &str, provider: XunleiQrProvider) -> String {
+    match provider {
+        XunleiQrProvider::Xunlei => xunlei_read_tip(ws_url),
+        XunleiQrProvider::Qq => xunlei_eval(
+            ws_url,
+            Some("xui.ptlogin2.qq.com"),
+            "(function(){var a=[];document.querySelectorAll('#err_m,.error,.err,[class*=error]').forEach(function(e){var t=(e.innerText||'').trim();if(t&&t.length<140&&t.indexOf('推荐使用快捷登录')<0&&a.indexOf(t)<0)a.push(t);});return a.join(' | ').slice(0,320);})()",
+        )
+        .unwrap_or_default(),
+        _ => xunlei_read_top_tip(ws_url),
+    }
+}
+
+/// 开始一次扫码流程：迅雷 App 直接取 iframe 里 data:image；微信/QQ/微博用页面二维码区域截图。
+fn xunlei_begin_qr(
+    ws_url: &str,
+    provider: XunleiQrProvider,
+    sink: &XunleiSink,
+) -> std::result::Result<Vec<u8>, String> {
+    navigate_page(ws_url, "https://pan.xunlei.com/login/")?;
+    xunlei_wait_ready(ws_url, 18)?;
+    match provider {
+        XunleiQrProvider::Xunlei => {
+            let _ = xunlei_eval_auth(
+                ws_url,
+                "(function(){var tabs=document.querySelectorAll('.xluweb-login-tabs__item');var hasImg=!!document.querySelector('img[src^=\"data:image\"]');if(tabs.length&&!hasImg){var b=document.querySelector('.xluweb-login-change__code');if(b)b.click();}return 'ok';})()",
+            );
+            let started = Instant::now();
+            loop {
+                if let Ok(v) = xunlei_eval_auth(
+                    ws_url,
+                    "(function(){var i=document.querySelector('img[src^=\"data:image\"]');if(!i)return '';var r=i.getBoundingClientRect();if(r.width<80)return '';return i.src;})()",
+                ) {
+                    if let Some(b64) = v.strip_prefix("data:image/png;base64,") {
+                        use base64::Engine;
+                        return base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .map_err(|e| format!("迅雷 App 二维码解码失败：{e}"));
+                    }
+                }
+                if started.elapsed() > Duration::from_secs(10) {
+                    return Err("迅雷 App 二维码未出现（页面可能改版）".into());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        _ => {
+            xunlei_click_social(ws_url, provider.key())?;
+            if provider == XunleiQrProvider::Weibo {
+                // 微博改走用户确认可用的 passport.weibo.com/sso/signin 入口（页内左侧二维码）。
+                xunlei_enter_weibo_passport(ws_url)?;
+            }
+            let started = Instant::now();
+            loop {
+                if started.elapsed() > Duration::from_secs(18) {
+                    return Err(format!(
+                        "{} 二维码未出现（可能被风控/页面已改版）",
+                        provider.title()
+                    ));
+                }
+                if let Ok(Some((x, y, w, h))) = xunlei_qr_rect(ws_url, provider) {
+                    std::thread::sleep(Duration::from_millis(220));
+                    if let Ok(png) = xunlei_capture_clip(ws_url, x, y, w, h) {
+                        sink(XunleiEvent::Status(format!(
+                            "{} 二维码已获取，请扫码并确认授权…",
+                            provider.title()
+                        )));
+                        return Ok(png);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(350));
+            }
+        }
+    }
+}
+
+const XUNLEI_SET_VALUE_JS: &str = "var setv=function(el,v){var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');d.set.call(el,v);el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));el.dispatchEvent(new Event('blur',{bubbles:true}));};";
+
+fn xunlei_start_password(ws_url: &str, account: &str, password: &str) -> std::result::Result<(), String> {
+    navigate_page(ws_url, "https://pan.xunlei.com/login/")?;
+    xunlei_wait_ready(ws_url, 18)?;
+    let _ = xunlei_eval_auth(
+        ws_url,
+        "(function(){var t=Array.prototype.slice.call(document.querySelectorAll('.xluweb-login-tabs__item')).filter(function(x){return (x.innerText||'').indexOf('账号密码')>=0;})[0];if(t&&(t.className||'').indexOf('is-active')<0)t.click();return 'ok';})()",
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    let js = format!(
+        "(function(){{{setv}var ins=document.querySelectorAll('.xluweb-login-tabs__content input');if(ins.length<2)return 'no-inputs';var chk=document.querySelector('.xlucommon-login-checkbox');if(chk&&!chk.checked)chk.click();setv(ins[0],{account});setv(ins[1],{password});var b=document.querySelector('button.xlucommon-login-button');if(!b)return 'no-btn';b.click();return 'submitted';}})()",
+        setv = XUNLEI_SET_VALUE_JS,
+        account = json!(account),
+        password = json!(password),
+    );
+    let r = xunlei_eval_auth(ws_url, &js)?;
+    if r != "submitted" {
+        return Err(format!("账号密码表单未就绪（{r}）"));
+    }
+    Ok(())
+}
+
+fn xunlei_start_sms(ws_url: &str, phone: &str) -> std::result::Result<(), String> {
+    navigate_page(ws_url, "https://pan.xunlei.com/login/")?;
+    xunlei_wait_ready(ws_url, 18)?;
+    let _ = xunlei_eval_auth(
+        ws_url,
+        "(function(){var t=Array.prototype.slice.call(document.querySelectorAll('.xluweb-login-tabs__item')).filter(function(x){return (x.innerText||'').indexOf('手机')>=0;})[0];if(t&&(t.className||'').indexOf('is-active')<0)t.click();var chk=document.querySelector('.xlucommon-login-checkbox');if(chk&&!chk.checked)chk.click();return 'ok';})()",
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    let js = format!(
+        "(function(){{{setv}var ins=document.querySelectorAll('.xluweb-login-tabs__content input');if(ins.length<1)return 'no-inputs';setv(ins[0],{phone});var code=document.querySelector('.xlubase-login-content__code');if(!code)return 'no-code';code.click();return 'sent';}})()",
+        setv = XUNLEI_SET_VALUE_JS,
+        phone = json!(phone),
+    );
+    let r = xunlei_eval_auth(ws_url, &js)?;
+    if r != "sent" {
+        return Err(format!("手机验证码表单未就绪（{r}）"));
+    }
+    Ok(())
+}
+
+fn xunlei_submit_sms(ws_url: &str, code: &str) -> std::result::Result<(), String> {
+    let js = format!(
+        "(function(){{{setv}var ins=document.querySelectorAll('.xluweb-login-tabs__content input');if(ins.length<2)return 'no-inputs';setv(ins[1],{code});var b=document.querySelector('button.xlucommon-login-button');if(!b)return 'no-btn';b.click();return 'submitted';}})()",
+        setv = XUNLEI_SET_VALUE_JS,
+        code = json!(code),
+    );
+    let r = xunlei_eval_auth(ws_url, &js)?;
+    if r != "submitted" {
+        return Err(format!("验证码表单未就绪（{r}）"));
+    }
+    Ok(())
+}
+
+/// 启动后台迅雷登录会话（内置 Chromium 以离屏窗口运行；App 显示二维码/表单）。
+/// 只启动一次；后续通过返回的 Sender 发送 StartQr / StartPassword / StartSms / SubmitSms / Close。
+pub fn start_xunlei_session(
+    drive_id: &str,
+    data_root: &Path,
+    cancel: Arc<AtomicBool>,
+    sink: XunleiSink,
+) -> Sender<XunleiCmd> {
+    let (tx, rx) = mpsc::channel::<XunleiCmd>();
+    let id = drive_id.to_string();
+    let root = data_root.to_path_buf();
+    std::thread::spawn(move || xunlei_session_thread(id, root, cancel, sink, rx));
+    tx
+}
+
+fn xunlei_session_thread(
+    _drive_id: String,
+    data_root: PathBuf,
+    cancel: Arc<AtomicBool>,
+    sink: XunleiSink,
+    rx: Receiver<XunleiCmd>,
+) {
+    let Some(browser) = find_browser() else {
+        sink(XunleiEvent::Error(
+            "找不到内置登录内核（程序目录下的「登录内核」）。请使用完整绿色版，或改用「令牌」/「内置浏览器」失败时的手动方式。".into(),
+        ));
+        return;
+    };
+    let port = free_port();
+    let profile = data_root
+        .join("浏览器登录")
+        .join(format!("xunlei-session-{}", now_secs()));
+    if let Err(e) = std::fs::create_dir_all(&profile) {
+        sink(XunleiEvent::Error(format!("创建迅雷登录临时配置失败：{e}")));
+        return;
+    }
+    if let Ok(mut g) = ACTIVE_LOGIN.lock() {
+        *g = Some(ActiveLogin {
+            profile: profile.clone(),
+            cancel: cancel.clone(),
+        });
+    }
+    let _guard = ActiveGuard {
+        profile: profile.clone(),
+    };
+    let mut child = match Command::new(&browser)
+        .args([
+            format!("--remote-debugging-port={port}"),
+            format!("--user-data-dir={}", profile.display()),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+            "--disable-sync".to_string(),
+            "--disable-background-networking".to_string(),
+            "--password-store=basic".to_string(),
+            "--disable-dev-shm-usage".to_string(),
+            "--window-size=1200,900".to_string(),
+            // 迅雷扫码/表单由 App 内显示，浏览器窗口放到屏幕外（看不到、不抢焦点）；
+            // 禁止后台节流，保证微信/QQ/微博二维码页仍持续轮询扫码状态。
+            "--window-position=-32000,-32000".to_string(),
+            "--disable-background-timer-throttling".to_string(),
+            "--disable-backgrounding-occluded-windows".to_string(),
+            "--disable-renderer-backgrounding".to_string(),
+            "--app=https://pan.xunlei.com/login/".to_string(),
+            "--disable-extensions".to_string(),
+            "--disable-component-update".to_string(),
+            "--disable-breakpad".to_string(),
+            "--disable-crash-reporter".to_string(),
+            "--disable-default-apps".to_string(),
+            "--deny-permission-prompts".to_string(),
+            "--disable-notifications".to_string(),
+        ])
+        .args(login_sandbox_compat_flags())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            sink(XunleiEvent::Error(format!("启动迅雷登录服务失败：{e}")));
+            return;
+        }
+    };
+    sink(XunleiEvent::Status(
+        "正在启动迅雷登录页（内置 Chromium 离屏运行）…".into(),
+    ));
+    let (_, mut ws_url) = match wait_page_target(port, Duration::from_secs(20)) {
+        Ok(v) => v,
+        Err(e) => {
+            sink(XunleiEvent::Error(format!("等待迅雷登录页超时：{e}")));
+            let _ = child.kill();
+            let _ = child.wait();
+            kill_kernel_processes(&profile);
+            cleanup_profile(&profile);
+            if let Ok(mut g) = ACTIVE_LOGIN.lock() {
+                *g = None;
+            }
+            return;
+        }
+    };
+    let mut weibo_bind_notified = false;
+    'session: loop {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        // 处理 App 命令
+        loop {
+            match rx.try_recv() {
+                Ok(XunleiCmd::Close) => break 'session,
+                Ok(cmd) => {
+                    weibo_bind_notified = false;
+                    // 页面若已登录/已跳转，重新取 target URL；目标通常保持同 id。
+                    if let Ok((_u, ws)) = wait_page_target(port, Duration::from_secs(1)) {
+                        ws_url = ws;
+                    }
+                    match cmd {
+                        XunleiCmd::StartQr { provider } => {
+                            sink(XunleiEvent::Status(format!(
+                                "正在打开 {} 扫码登录入口…",
+                                provider.title()
+                            )));
+                            match xunlei_begin_qr(&ws_url, provider, &sink) {
+                                Ok(png) => sink(XunleiEvent::Qr { provider, png }),
+                                Err(e) => sink(XunleiEvent::Error(e)),
+                            }
+                        }
+                        XunleiCmd::StartPassword { provider, account, password } => {
+                            let label = provider.title();
+                            sink(XunleiEvent::Status(format!(
+                                "正在向{label}登录页提交账号密码（若要求滑块/短信验证，请改用内置浏览器）…"
+                            )));
+                            let attempt = match provider {
+                                XunleiQrProvider::Xunlei => {
+                                    xunlei_start_password(&ws_url, &account, &password)
+                                }
+                                XunleiQrProvider::Qq => {
+                                    qq_start_password(&ws_url, &account, &password)
+                                }
+                                XunleiQrProvider::Weibo => {
+                                    weibo_start_password(&ws_url, &account, &password)
+                                }
+                                XunleiQrProvider::Wechat => {
+                                    Err("微信登录仅支持扫码，不支持账号密码".into())
+                                }
+                            };
+                            match attempt {
+                                Ok(()) => {
+                                    std::thread::sleep(Duration::from_millis(1500));
+                                    let tip = xunlei_read_any_tip(&ws_url, provider);
+                                    if tip.is_empty() {
+                                        sink(XunleiEvent::Status(format!(
+                                            "{label}账号密码已提交，等待登录结果…"
+                                        )));
+                                    } else {
+                                        sink(XunleiEvent::Error(format!(
+                                            "账号密码登录未通过：{tip}"
+                                        )));
+                                    }
+                                }
+                                Err(e) => sink(XunleiEvent::Error(e)),
+                            }
+                        }
+                        XunleiCmd::StartSms { provider, phone } => {
+                            let label = provider.title();
+                            sink(XunleiEvent::Status(format!(
+                                "正在向{label}发送短信验证码…"
+                            )));
+                            let attempt = match provider {
+                                XunleiQrProvider::Xunlei => xunlei_start_sms(&ws_url, &phone),
+                                XunleiQrProvider::Weibo => weibo_start_sms(&ws_url, &phone),
+                                XunleiQrProvider::Qq => {
+                                    Err("QQ 登录仅支持扫码/账号密码，不支持短信验证码".into())
+                                }
+                                XunleiQrProvider::Wechat => {
+                                    Err("微信登录仅支持扫码，不支持短信验证码".into())
+                                }
+                            };
+                            match attempt {
+                                Ok(()) => {
+                                    std::thread::sleep(Duration::from_millis(1600));
+                                    let tip = xunlei_read_any_tip(&ws_url, provider);
+                                    if tip.is_empty() {
+                                        sink(XunleiEvent::SmsSent(format!(
+                                            "{label}验证码已发送，请查看手机短信并输入验证码"
+                                        )));
+                                    } else {
+                                        sink(XunleiEvent::Error(format!(
+                                            "发送验证码未通过：{tip}"
+                                        )));
+                                    }
+                                }
+                                Err(e) => sink(XunleiEvent::Error(e)),
+                            }
+                        }
+                        XunleiCmd::SubmitSms { provider, code } => {
+                            let label = provider.title();
+                            sink(XunleiEvent::Status(format!(
+                                "正在提交{label}短信验证码…"
+                            )));
+                            let attempt = match provider {
+                                XunleiQrProvider::Xunlei => xunlei_submit_sms(&ws_url, &code),
+                                XunleiQrProvider::Weibo => weibo_submit_sms(&ws_url, &code),
+                                _ => Err(format!("{label}不支持短信验证码登录")),
+                            };
+                            match attempt {
+                                Ok(()) => {
+                                    std::thread::sleep(Duration::from_millis(1500));
+                                    let tip = xunlei_read_any_tip(&ws_url, provider);
+                                    if tip.is_empty() {
+                                        sink(XunleiEvent::Status(format!(
+                                            "{label}验证码已提交，等待登录结果…"
+                                        )));
+                                    } else {
+                                        sink(XunleiEvent::Error(format!(
+                                            "短信登录未通过：{tip}"
+                                        )));
+                                    }
+                                }
+                                Err(e) => sink(XunleiEvent::Error(e)),
+                            }
+                        }
+                        XunleiCmd::Close => break 'session,
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break 'session,
+            }
+        }
+        // 微博扫码后的 OAuth「网站连接」确认页：用户已在手机确认，页面还需点一次“连接”。
+        if let Ok(href) = xunlei_eval_top(&ws_url, "location.href") {
+            if href.contains("api.weibo.com/oauth2/authorize") {
+                if let Ok(r) = xunlei_eval_top(
+                    &ws_url,
+                    "(function(){if((document.body.innerText||'').indexOf('将允许')<0)return '';var b=document.querySelector('a.WB_btn_link.formbtn_01')||document.querySelector('input[type=submit]');if(!b)return '';b.click();return 'clicked';})()",
+                ) {
+                    if r == "clicked" {
+                        sink(XunleiEvent::Status(
+                            "微博已扫码，正在确认 OAuth 授权…".into(),
+                        ));
+                    }
+                }
+            }
+            // 部分微博账号首次登录迅雷必须在网页里「绑定手机号」；离屏窗口无法让用户输入，
+            // 明确提示改用内置浏览器完成绑定，而不是一直显示二维码。
+            if !weibo_bind_notified
+                && href.contains("i.xunlei.com/center/account/personal/auth")
+            {
+                if let Ok(text) = xunlei_eval_auth(&ws_url, "document.body.innerText") {
+                    if text.contains("绑定手机号") || text.contains("请绑定手机") {
+                        weibo_bind_notified = true;
+                        sink(XunleiEvent::Error(
+                            "该微博账号首次登录迅雷需要在网页里绑定手机号（为账号安全）。请改用「内置浏览器」完成绑定，或换用已绑定手机的微博账号。".into(),
+                        ));
+                    } else if text.contains("安全验证") || text.contains("拖动滑块") {
+                        weibo_bind_notified = true;
+                        sink(XunleiEvent::Error(
+                            "登录页要求安全验证（滑块/短信校验）。请改用「内置浏览器」手动完成验证。".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        // 轮询 localStorage 登录态
+        if let Ok(Some(tokens)) = poll_xunlei_credentials(&ws_url) {
+            sink(XunleiEvent::Tokens(tokens));
+            break 'session;
+        }
+        if let Ok((_u, ws)) = wait_page_target(port, Duration::from_millis(300)) {
+            // target ws 在同一标签页导航时保持不变；这里只刷新引用，兼容重定向新开标签。
+            ws_url = ws;
+        }
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    kill_kernel_processes(&profile);
+    cleanup_profile(&profile);
+    if let Ok(mut g) = ACTIVE_LOGIN.lock() {
+        *g = None;
+    }
 }
 
 /// 用 CDP 把页面导航到指定地址（百度补偿：触发 pan 域会话 Cookie 下发）。
@@ -1032,6 +2021,25 @@ fn wait_page_target(port: u16, timeout: Duration) -> std::result::Result<(String
 ///
 /// 流程：启动浏览器 → 等 CDP 端口 → 每 2 秒查一次 Cookie → 必需键齐全后回调 Cookies → 关闭浏览器。
 pub fn run(kind: DriveKind, drive_id: &str, data_root: &Path, cancel: Arc<AtomicBool>, sink: Sink) {
+    run_with_mode(
+        kind,
+        drive_id,
+        data_root,
+        cancel,
+        sink,
+        XunleiLoginMode::default(),
+    );
+}
+
+/// 同 [`run`]，但可为迅雷指定要自动定位的登录方式（手机/账号密码/微信/QQ/扫码）。
+pub fn run_with_mode(
+    kind: DriveKind,
+    drive_id: &str,
+    data_root: &Path,
+    cancel: Arc<AtomicBool>,
+    sink: Sink,
+    xunlei_mode: XunleiLoginMode,
+) {
     let Some(browser) = find_browser() else {
         sink(BrowserLoginEvent::Failed(
             "找不到内置登录内核（程序目录下的「登录内核」）。请使用完整绿色版/安装包重新解压；也可改用「Cookie」标签手动导入。"
@@ -1109,9 +2117,21 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
     let ver = kernel_info()
         .map(|k| k.version)
         .unwrap_or_else(|| "Chromium".to_string());
-    sink(BrowserLoginEvent::Started(format!(
-        "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
-    )));
+    if matches!(kind, DriveKind::Xunlei) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：已定位「{}」{}，请在窗口中完成操作，成功后自动导入并回到本程序",
+            xunlei_mode.title(),
+            match xunlei_mode {
+                XunleiLoginMode::Wechat | XunleiLoginMode::Qq => "（扫码/授权）",
+                XunleiLoginMode::Qr => "（用手机迅雷扫码）",
+                _ => "（在窗口内输入手机号/验证码或账号密码）",
+            }
+        )));
+    } else {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
+        )));
+    }
 
     #[cfg(feature = "acceptance")]
     if std::env::var("WP_LOGIN_TEST_COOKIES").map(|v| v == "1").unwrap_or(false) {
@@ -1131,6 +2151,7 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
     let mut last_nudge = Instant::now()
         .checked_sub(Duration::from_secs(8))
         .unwrap_or_else(Instant::now);
+    let mut xunlei_mode_applied = matches!(xunlei_mode, XunleiLoginMode::Auto);
     let result: std::result::Result<Option<String>, String> = loop {
         if cancel.load(Ordering::Relaxed) {
             break Err("已取消浏览器登录".into());
@@ -1158,6 +2179,23 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                         wp_core::log_info!("界面", "内置登录窗口：自动点击登录按钮 → {r}");
                         if r.starts_with("clicked") {
                             login_clicked = true;
+                        }
+                    }
+                }
+                // 迅雷：登录页是 pan.xunlei.com 内嵌的 i.xunlei.com OAuth iframe；
+                // 依据逆向得到的 DOM 选择器自动切到目标方式（手机/账号密码/微信/QQ/扫码）。
+                if matches!(kind, DriveKind::Xunlei)
+                    && !xunlei_mode_applied
+                    && url.contains("pan.xunlei.com")
+                {
+                    match xunlei_prepare_login(&ws, xunlei_mode) {
+                        Ok(true) => xunlei_mode_applied = true,
+                        Ok(false) => {}
+                        Err(e) => {
+                            if last_err != e {
+                                wp_core::log_debug!("界面", "迅雷登录入口定位重试：{e}");
+                                last_err = e;
+                            }
                         }
                     }
                 }
@@ -1215,6 +2253,35 @@ mod tests {
     static KERNEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn kernel_lock() -> std::sync::MutexGuard<'static, ()> {
         KERNEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn xunlei_modes_stable_keys_and_titles() {
+        assert_eq!(XunleiLoginMode::default(), XunleiLoginMode::Phone);
+        assert_eq!(XunleiLoginMode::Phone.key(), "phone");
+        assert_eq!(XunleiLoginMode::Password.key(), "password");
+        assert_eq!(XunleiLoginMode::Wechat.key(), "wechat");
+        assert_eq!(XunleiLoginMode::Qq.key(), "qq");
+        assert_eq!(XunleiLoginMode::Qr.key(), "qr");
+        assert_eq!(XunleiLoginMode::Auto.key(), "auto");
+        assert!(XunleiLoginMode::Wechat.title().contains("微信"));
+        assert!(XunleiLoginMode::Qq.title().contains("QQ"));
+    }
+
+    #[test]
+    fn find_frame_id_recurses_into_nested_xunlei_auth_frame() {
+        let tree = serde_json::json!({
+            "frame": {"id": "top", "url": "https://pan.xunlei.com/login/"},
+            "childFrames": [{
+                "frame": {"id": "child", "url": "https://i.xunlei.com/center/account/personal/auth/?ui_client_id=Xqp0kJBXWhwaTpB6"},
+                "childFrames": []
+            }]
+        });
+        assert_eq!(
+            find_frame_id(&tree, "i.xunlei.com/center/account/personal/auth").as_deref(),
+            Some("child")
+        );
+        assert!(find_frame_id(&tree, "example.com").is_none());
     }
 
     fn cookie(name: &str, value: &str, domain: &str) -> CdpCookie {
