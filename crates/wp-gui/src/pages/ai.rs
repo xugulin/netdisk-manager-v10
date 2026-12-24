@@ -18,59 +18,74 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use wp_ai::{ProviderConfig, ProviderKind};
 
-/// API 供应商预设（OpenAI 兼容 /v1 地址）。
-struct ApiPreset {
-    key: &'static str,
-    name: &'static str,
+/// DSH 的 pi-ai 内置第三方模型提供商目录（本软件「添加模型供应商」的默认厂商列表与 DSH 完全一致）。
+///
+/// 来源：当前安装的 DSH `@earendil-works/pi-ai`（1.9.0）`getBuiltinProviders()` 的 44 家，
+/// 按 DSH 顺序排列；base/model 来自 DSH `dsh-llm-pi-ai` 的 provider-data 与内置模型目录。
+/// 注意：本软件 wp-ai 目前只实现 OpenAI Chat Completions 协议（`protocol == "openai-completions"`）；
+/// 其余协议（Anthropic Messages / Gemini / Bedrock / Responses 等）的厂商仍可按 DSH 列表添加/保存配置，
+/// 但实际调用会失败，界面会提示改用兼容中转地址/自定义模型 API。
+struct DshProvider {
+    id: &'static str,
     base: &'static str,
     model: &'static str,
-    note: &'static str,
+    protocol: &'static str,
 }
 
-const API_PRESETS: &[ApiPreset] = &[
-    ApiPreset {
-        key: "deepseek",
-        name: "DeepSeek",
-        base: "https://api.deepseek.com/v1",
-        model: "deepseek-chat",
-        note: "深度求索",
-    },
-    ApiPreset {
-        key: "openai",
-        name: "OpenAI",
-        base: "https://api.openai.com/v1",
-        model: "gpt-4o-mini",
-        note: "OpenAI 官方",
-    },
-    ApiPreset {
-        key: "qwen",
-        name: "通义千问",
-        base: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        model: "qwen-plus",
-        note: "阿里云百炼",
-    },
-    ApiPreset {
-        key: "glm",
-        name: "智谱 GLM",
-        base: "https://open.bigmodel.cn/api/paas/v4",
-        model: "glm-4-flash",
-        note: "智谱开放平台",
-    },
-    ApiPreset {
-        key: "kimi",
-        name: "Kimi / Moonshot",
-        base: "https://api.moonshot.cn/v1",
-        model: "moonshot-v1-8k",
-        note: "月之暗面",
-    },
-    ApiPreset {
-        key: "siliconflow",
-        name: "硅基流动",
-        base: "https://api.siliconflow.cn/v1",
-        model: "Qwen/Qwen2.5-7B-Instruct",
-        note: "SiliconFlow",
-    },
+const DSH_PROVIDERS: &[DshProvider] = &[
+    DshProvider { id: "amazon-bedrock", base: "", model: "amazon.nova-2-lite-v1:0", protocol: "bedrock-converse-stream" },
+    DshProvider { id: "ant-ling", base: "https://api.ant-ling.com/v1", model: "Ling-3.0-flash", protocol: "openai-completions" },
+    DshProvider { id: "anthropic", base: "https://api.anthropic.com", model: "claude-fable-5", protocol: "anthropic-messages" },
+    DshProvider { id: "azure", base: "", model: "chat-latest", protocol: "azure-openai-responses" },
+    DshProvider { id: "baseten", base: "https://inference.baseten.co/v1", model: "deepseek-ai/DeepSeek-V4-Pro-0813", protocol: "openai-completions" },
+    DshProvider { id: "cerebras", base: "https://api.cerebras.ai/v1", model: "gpt-oss-120b", protocol: "openai-completions" },
+    DshProvider { id: "cloudflare-ai-gateway", base: "", model: "claude-fable-5", protocol: "anthropic-messages" },
+    DshProvider { id: "cloudflare-workers-ai", base: "", model: "@cf/daily-co/phonellm-mini-alpha-2", protocol: "openai-completions" },
+    DshProvider { id: "deepseek", base: "https://api.deepseek.com", model: "deepseek-flash", protocol: "openai-completions" },
+    DshProvider { id: "fireworks", base: "https://api.fireworks.ai/inference", model: "accounts/fireworks/models/deepseek-v4p1-flash", protocol: "anthropic-messages" },
+    DshProvider { id: "github-copilot", base: "https://api.individual.githubcopilot.com", model: "claude-fable-5", protocol: "anthropic-messages" },
+    DshProvider { id: "google", base: "https://generativelanguage.googleapis.com/v1beta", model: "deep-research-max-preview-04-2026", protocol: "google-generative-ai" },
+    DshProvider { id: "google-ai-ultra", base: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-3.5-flash-lite", protocol: "google-interactions" },
+    DshProvider { id: "google-vertex", base: "", model: "gemini-3-flash-preview", protocol: "google-vertex" },
+    DshProvider { id: "groq", base: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-120b", protocol: "openai-completions" },
+    DshProvider { id: "huggingface", base: "https://router.huggingface.co/v1", model: "Amazon-FMR/Ergo", protocol: "openai-completions" },
+    DshProvider { id: "kimi-coding", base: "https://api.kimi.com/coding/v1", model: "k3", protocol: "openai-completions" },
+    DshProvider { id: "meta", base: "https://api.meta.ai/v1", model: "muse-ember-1.0", protocol: "openai-responses" },
+    DshProvider { id: "minimax", base: "https://api.minimax.io/anthropic", model: "MiniMax-M2.7", protocol: "anthropic-messages" },
+    DshProvider { id: "minimax-cn", base: "https://api.minimaxi.com/anthropic", model: "MiniMax-M2.7", protocol: "anthropic-messages" },
+    DshProvider { id: "mistral", base: "https://api.mistral.ai", model: "codestral-2508", protocol: "mistral-conversations" },
+    DshProvider { id: "moonshotai", base: "https://api.moonshot.ai/v1", model: "kimi-k2.6", protocol: "openai-completions" },
+    DshProvider { id: "moonshotai-cn", base: "https://api.moonshot.cn/v1", model: "kimi-k2.6", protocol: "openai-completions" },
+    DshProvider { id: "nvidia", base: "https://integrate.api.nvidia.com/v1", model: "minimaxai/minimax-m3.1-flash", protocol: "openai-completions" },
+    DshProvider { id: "openai", base: "https://api.openai.com/v1", model: "chat-latest", protocol: "openai-responses" },
+    DshProvider { id: "openai-codex", base: "https://chatgpt.com/backend-api", model: "gpt-5.6-luna", protocol: "openai-codex-responses" },
+    DshProvider { id: "opencode", base: "", model: "claude-fable-5", protocol: "anthropic-messages" },
+    DshProvider { id: "opencode-go", base: "", model: "claude-haiku-5-5", protocol: "anthropic-messages" },
+    DshProvider { id: "openrouter", base: "https://openrouter.ai/api/v1", model: "~anthropic/claude-fable-latest", protocol: "anthropic-messages" },
+    DshProvider { id: "qwen-token-plan", base: "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1", model: "deepseek-v4-flash-0731", protocol: "openai-completions" },
+    DshProvider { id: "qwen-token-plan-cn", base: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1", model: "deepseek-v4-flash-0731", protocol: "openai-completions" },
+    DshProvider { id: "qwen-token-plan-individual", base: "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1", model: "deepseek-v4-flash-0731", protocol: "openai-completions" },
+    DshProvider { id: "qwen-token-plan-individual-cn", base: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1", model: "deepseek-v4-flash-0731", protocol: "openai-completions" },
+    DshProvider { id: "radius", base: "https://radius.pi.dev/v1", model: "balanced", protocol: "pi-messages" },
+    DshProvider { id: "together", base: "https://api.together.ai/v1", model: "deepseek-ai/DeepSeek-V4.1-Flash", protocol: "openai-completions" },
+    DshProvider { id: "typesafe", base: "", model: "", protocol: "" },
+    DshProvider { id: "vercel-ai-gateway", base: "https://ai-gateway.vercel.sh", model: "alibaba/qwen-3-14b", protocol: "anthropic-messages" },
+    DshProvider { id: "xai", base: "https://api.x.ai/v1", model: "grok-4.3", protocol: "openai-responses" },
+    DshProvider { id: "xiaomi", base: "https://api.xiaomimimo.com/v1", model: "mimo-v2.6-flash", protocol: "openai-completions" },
+    DshProvider { id: "xiaomi-token-plan-ams", base: "https://token-plan-ams.xiaomimimo.com/v1", model: "mimo-v2.6-flash", protocol: "openai-completions" },
+    DshProvider { id: "xiaomi-token-plan-cn", base: "https://token-plan-cn.xiaomimimo.com/v1", model: "mimo-v2.6-flash", protocol: "openai-completions" },
+    DshProvider { id: "xiaomi-token-plan-sgp", base: "https://token-plan-sgp.xiaomimimo.com/v1", model: "mimo-v2.6-flash", protocol: "openai-completions" },
+    DshProvider { id: "zai", base: "https://api.z.ai/api/coding/paas/v4", model: "glm-4.7", protocol: "openai-completions" },
+    DshProvider { id: "zai-coding-cn", base: "https://open.bigmodel.cn/api/coding/paas/v4", model: "glm-5.3", protocol: "openai-completions" },
 ];
+
+fn dsh_provider(id: &str) -> Option<&'static DshProvider> {
+    DSH_PROVIDERS.iter().find(|p| p.id == id)
+}
+
+fn protocol_supported(protocol: &str) -> bool {
+    protocol == "openai-completions"
+}
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let t = app.theme;
@@ -219,9 +234,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             ui.add_space(8.0);
 
             if ai.config_tab == 0 {
-                show_local_store(ui, &t, &root, &cfg_path, &mut toasts);
+                show_local_store(ai, ui, &t, &root, &cfg_path, &mut save_now, &mut toasts);
             } else {
-                show_api_config(ai, ui, &t, &cfg_path, &mut save_now, &mut toasts);
+                show_api_config(ai, ui, &t, &mut save_now, &mut toasts);
             }
         });
 
@@ -256,10 +271,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn show_local_store(
+    ai: &mut AiUi,
     ui: &mut Ui,
     t: &Theme,
     root: &Path,
     cfg_path: &Path,
+    save_now: &mut bool,
     toasts: &mut Vec<(ToastKind, String)>,
 ) {
     let snap = ai_store::snapshot(root);
@@ -284,6 +301,17 @@ fn show_local_store(
     let mut refresh_clicked = false;
     let mut install_id: Option<String> = None;
     let mut uninstall_id: Option<String> = None;
+    let mut select_local_id: Option<String> = None;
+    let active_local_file: Option<String> = ai
+        .cfg
+        .providers
+        .iter()
+        .find(|p| p.kind == ProviderKind::LocalWhisper && p.enabled)
+        .and_then(|p| {
+            Path::new(&p.model)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+        });
 
     widgets::card(ui, t, |ui| {
         ui.set_min_width(ui.available_width());
@@ -348,13 +376,21 @@ fn show_local_store(
         }
     } else {
         // 列宽：序号 / 模型（三行） / 状态 / 评分 / 大小 / 操作。
-        let model_w = (ui.available_width() - 500.0).clamp(260.0, 580.0);
+        let model_w = (ui.available_width() - 560.0).clamp(240.0, 560.0);
         egui::Grid::new("ai_store_grid")
-            .num_columns(6)
+            .num_columns(7)
             .spacing([12.0, 10.0])
             .striped(true)
             .show(ui, |ui| {
-                for h in ["序号", "模型（名称 / 简介 / 推荐理由）", "状态", "评分", "大小", "操作"] {
+                for h in [
+                    "序号",
+                    "模型（名称 / 简介 / 推荐理由）",
+                    "状态",
+                    "评分",
+                    "大小",
+                    "操作",
+                    "选用",
+                ] {
                     ui.label(RichText::new(h).size(11.5).strong().color(t.text_weak));
                 }
                 ui.end_row();
@@ -450,6 +486,20 @@ fn show_local_store(
                     } else if widgets::primary_button(ui, t, "安装").clicked() {
                         install_id = Some(row.file.clone());
                     }
+                    // 第 7 列：已安装模型单选当前使用的本地模型；未安装留空。
+                    if row.installed && row.download.is_none() {
+                        let selected = active_local_file.as_deref() == Some(row.file.as_str());
+                        if ui
+                            .radio(selected, "")
+                            .on_hover_text("设为当前使用的本地模型（单选；自动启用本地 Whisper）")
+                            .clicked()
+                            && !selected
+                        {
+                            select_local_id = Some(row.file.clone());
+                        }
+                    } else {
+                        ui.label("");
+                    }
                     ui.end_row();
                 }
             });
@@ -468,6 +518,16 @@ fn show_local_store(
             Err(e) => toasts.push((ToastKind::Warn, format!("安装未开始：{e}"))),
         }
     }
+    if let Some(file) = select_local_id {
+        match select_local_model(ai, root, &file) {
+            Ok(msg) => {
+                ai.config_msg = msg;
+                *save_now = true;
+                toasts.push((ToastKind::Info, format!("已选用本地模型 {file}")));
+            }
+            Err(e) => toasts.push((ToastKind::Warn, format!("切换本地模型失败：{e}"))),
+        }
+    }
     if refresh_clicked {
         ai_store::refresh(root);
         toasts.push((ToastKind::Info, "正在刷新模型列表…".into()));
@@ -477,7 +537,7 @@ fn show_local_store(
         ui,
         t,
         &format!(
-            "模型安装目录：{}\n已安装模型会排在列表最前，并按推荐分从高到低排序；未安装模型排在其后，同样按推荐分从高到低。\n安装完成后自动写入本地 Whisper Provider（模型路径 + 启用），可直接在播放器 AI 助手中生成字幕。",
+            "模型安装目录：{}\n已安装模型会排在列表最前，并按推荐分从高到低排序；未安装模型排在其后，同样按推荐分从高到低。\n第 7 列「选用」可单选当前使用的已安装模型（自动启用本地 Whisper Provider 并保存）；安装完成后也会自动启用该模型。",
             snap.models_dir
         ),
     );
@@ -504,86 +564,20 @@ fn show_api_config(
     ai: &mut AiUi,
     ui: &mut Ui,
     t: &Theme,
-    cfg_path: &Path,
     save_now: &mut bool,
     toasts: &mut Vec<(ToastKind, String)>,
 ) {
-    // 顶部概览 + API Key 保存选项（不展示旧版内联字段表单）。
-    widgets::card(ui, t, |ui| {
-        ui.set_min_width(ui.available_width());
-        let enabled_ids: Vec<&str> = ai
-            .cfg
-            .providers
-            .iter()
-            .filter(|p| p.kind.is_remote() && p.enabled)
-            .map(|p| remote_display_name(p))
-            .collect();
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("🌐 API AI 配置")
-                    .size(15.0)
-                    .strong()
-                    .color(t.text),
-            );
-            ui.separator();
-            ui.label(
-                RichText::new(if enabled_ids.is_empty() {
-                    "还没有已启用的 API 模型供应商".to_string()
-                } else {
-                    format!("已启用：{}", enabled_ids.join(" / "))
-                })
-                .size(12.0)
-                .color(t.text_weak),
-            );
-            ui.label(
-                RichText::new(format!("模型来源：{}", ai.cfg.mode_label()))
-                    .size(11.5)
-                    .color(t.accent),
-            );
-        });
-        if !ai.cfg.mode_api() {
-            widgets::hint(
-                ui,
-                t,
-                "当前 AI 模式未勾选「API」：可以继续添加/编辑供应商，但实际调用只走本地模型，直到在第一行勾选 API。",
-            );
-        }
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.checkbox(
-                &mut ai.remember_api_keys,
-                "保存 API Key 到本机（明文，AI配置.json）",
-            );
-            widgets::hint(
-                ui,
-                t,
-                "默认不勾选：API Key 仅本次运行内存，不写日志/不落盘；勾选后明文写入本机文件，请只在个人电脑使用。",
-            );
-        });
-        if !ai.config_msg.is_empty() {
-            ui.label(
-                RichText::new(&ai.config_msg)
-                    .size(11.5)
-                    .color(t.text_weak),
-            );
-        }
-        widgets::hint(ui, t, &format!("配置文件：{}", cfg_path.display()));
-    });
-    ui.add_space(8.0);
-
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("模型供应商")
-                .size(13.5)
-                .strong()
-                .color(t.text),
-        );
-        widgets::hint(
-            ui,
-            t,
-            "点「＋ 添加模型供应商」选择默认供应商，或自定义模型 API；列表只保留摘要，点「编辑」修改 Key/地址/模型。",
-        );
-    });
+    ui.label(
+        RichText::new("模型供应商")
+            .size(13.5)
+            .strong()
+            .color(t.text),
+    );
+    widgets::hint(
+        ui,
+        t,
+        "点「＋ 添加模型供应商」选择 DSH 同款第三方模型提供商（44 家）或自定义模型 API；API 模型只能单选——点击左侧单选按钮切换当前唯一使用的供应商。\n列表只保留摘要，点「编辑」修改 Key/地址/模型。",
+    );
     ui.add_space(4.0);
 
     // 远端供应商按 priority 排序显示；显示下标用完整 providers 的下标，便于操作。
@@ -599,10 +593,8 @@ fn show_api_config(
 
     let mut edit_idx: Option<usize> = None;
     let mut delete_idx: Option<usize> = None;
-    let mut move_up: Option<usize> = None;
-    let mut move_down: Option<usize> = None;
+    let mut select_idx: Option<usize> = None;
     let total_count = ai.cfg.providers.len();
-    let group_count = remote_indices.len();
 
     if remote_indices.is_empty() {
         widgets::card(ui, t, |ui| {
@@ -614,7 +606,7 @@ fn show_api_config(
             );
         });
     } else {
-        for (pos, &idx) in remote_indices.iter().enumerate() {
+        for &idx in remote_indices.iter() {
             let p = &mut ai.cfg.providers[idx];
             let disp = remote_display_name(p).to_string();
             let has_key = !p.api_key.trim().is_empty();
@@ -628,8 +620,15 @@ fn show_api_config(
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut p.enabled, "")
-                            .on_hover_text("启用/停用该模型供应商");
+                        let was_selected = p.enabled;
+                        if ui
+                            .radio(was_selected, "")
+                            .on_hover_text("设为当前唯一使用的 API 模型（单选）")
+                            .clicked()
+                            && !was_selected
+                        {
+                            select_idx = Some(idx);
+                        }
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -640,11 +639,11 @@ fn show_api_config(
                                 );
                                 if p.enabled {
                                     ui.label(
-                                        RichText::new("● 启用").size(10.5).color(t.success),
+                                        RichText::new("● 当前使用").size(10.5).color(t.success),
                                     );
                                 } else {
                                     ui.label(
-                                        RichText::new("○ 停用").size(10.5).color(t.text_weak),
+                                        RichText::new("○ 未使用").size(10.5).color(t.text_weak),
                                     );
                                 }
                                 ui.label(
@@ -688,23 +687,6 @@ fn show_api_config(
                                 {
                                     edit_idx = Some(idx);
                                 }
-                                if ui
-                                    .add_enabled(
-                                        pos + 1 < group_count,
-                                        egui::Button::new("↓").small(),
-                                    )
-                                    .on_hover_text("降低 API 组内优先级")
-                                    .clicked()
-                                {
-                                    move_down = Some(idx);
-                                }
-                                if ui
-                                    .add_enabled(pos > 0, egui::Button::new("↑").small())
-                                    .on_hover_text("提高 API 组内优先级")
-                                    .clicked()
-                                {
-                                    move_up = Some(idx);
-                                }
                             },
                         );
                     });
@@ -713,10 +695,38 @@ fn show_api_config(
         }
     }
 
-    if let Some(idx) = delete_idx {
+    if let Some(idx) = select_idx {
+        if idx < ai.cfg.providers.len() {
+            for p in &mut ai.cfg.providers {
+                if p.kind.is_remote() {
+                    p.enabled = false;
+                }
+            }
+            ai.cfg.providers[idx].enabled = true;
+            let name = remote_display_name(&ai.cfg.providers[idx]).to_string();
+            ai.config_msg = format!("已切换当前使用的 API 模型：{name}；已自动保存");
+            *save_now = true;
+            toasts.push((ToastKind::Info, format!("当前 API 模型：{name}")));
+        }
+    } else if let Some(idx) = delete_idx {
         if ai.cfg.providers.len() > 1 && idx < ai.cfg.providers.len() {
+            let was_selected = ai.cfg.providers[idx].enabled;
             let removed = ai.cfg.providers.remove(idx);
             ai_panel::renumber_priorities(&mut ai.cfg.providers);
+            // 若删除的是当前使用的 API 模型：自动选择剩余远端中优先级最高的一个。
+            if was_selected {
+                if let Some(next_idx) = ai
+                    .cfg
+                    .providers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.kind.is_remote())
+                    .min_by_key(|(i, p)| (p.priority, *i))
+                    .map(|(i, _)| i)
+                {
+                    ai.cfg.providers[next_idx].enabled = true;
+                }
+            }
             ai.config_msg = format!("已删除模型供应商 {}；已自动保存", removed.id);
             *save_now = true;
             toasts.push((
@@ -724,14 +734,6 @@ fn show_api_config(
                 format!("已删除模型供应商 {}", remote_display_name(&removed)),
             ));
         }
-    } else if let Some(idx) = move_up {
-        move_provider_within_group(&mut ai.cfg.providers, idx, true);
-        ai.config_msg = "已调整 API 供应商优先级；已自动保存".into();
-        *save_now = true;
-    } else if let Some(idx) = move_down {
-        move_provider_within_group(&mut ai.cfg.providers, idx, false);
-        ai.config_msg = "已调整 API 供应商优先级；已自动保存".into();
-        *save_now = true;
     } else if let Some(idx) = edit_idx {
         if let Some(p) = ai.cfg.providers.get(idx) {
             ai.api_dialog_editing = Some(p.id.clone());
@@ -755,26 +757,34 @@ fn show_api_config(
     widgets::hint(
         ui,
         t,
-        "说明：列表顺序即 API 组内优先级（↑/↓ 可调整）；全部勾选启用、Key 已填写的供应商会按顺序参与调用。\nAPI 供应商只用于字幕翻译/摘要等需要 LLM 的任务；本地 Whisper 语音模型在「本地 AI 配置」Tab 中安装。",
+        "说明：API 模型只能单选——点击每行左侧单选按钮选择唯一使用的供应商；添加新供应商会自动设为当前使用（其余自动停用）。\nAPI 供应商用于字幕翻译/摘要等需要 LLM 的任务；本地 Whisper 语音模型在「本地 AI 配置」Tab 中安装。",
     );
 }
 
-/// 打开弹窗时初始化默认草稿（DeepSeek 预设）。
+/// 打开弹窗时初始化默认草稿（DSH 目录中的 DeepSeek 预设，便于直接使用）。
 impl AiUi {
     fn create_api_draft_default(&mut self) {
         self.api_dialog_error.clear();
-        let p = API_PRESETS.first();
-        if let Some(p) = p {
-            self.api_dialog_preset = p.key.to_string();
-            self.api_draft_name = p.name.to_string();
-            self.api_draft_base = p.base.to_string();
-            self.api_draft_model = p.model.to_string();
-        } else {
-            self.api_dialog_preset = "custom".into();
-            self.api_draft_name = "自定义 API".into();
-            self.api_draft_base.clear();
-            self.api_draft_model.clear();
-        }
+        let p = dsh_provider("deepseek")
+            .or_else(|| {
+                DSH_PROVIDERS
+                    .iter()
+                    .find(|p| !p.base.is_empty() && protocol_supported(p.protocol))
+            })
+            .unwrap_or(&DSH_PROVIDERS[0]);
+        self.api_dialog_preset = p.id.to_string();
+        self.api_draft_name = p.id.to_string();
+        self.api_draft_base = p.base.to_string();
+        self.api_draft_model = p.model.to_string();
+        self.api_draft_key.clear();
+    }
+
+    fn create_custom_draft(&mut self) {
+        self.api_dialog_error.clear();
+        self.api_dialog_preset = "custom".into();
+        self.api_draft_name = "自定义 API".into();
+        self.api_draft_base.clear();
+        self.api_draft_model.clear();
         self.api_draft_key.clear();
     }
 }
@@ -801,7 +811,7 @@ fn show_api_dialog(
     })
     .collapsible(false)
     .resizable(false)
-    .default_width(580.0)
+    .default_width(620.0)
     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
     .open(&mut open)
     .show(&ctx, |ui| {
@@ -809,38 +819,87 @@ fn show_api_dialog(
         let mut close = false;
 
         if editing.is_none() {
-            ui.label(RichText::new("选择默认供应商，或自定义模型 API：").size(12.5).color(t.text));
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                for preset in API_PRESETS {
-                    let selected = ai.api_dialog_preset == preset.key;
-                    if ui.selectable_label(selected, preset.name).clicked() {
-                        ai.api_dialog_error.clear();
-                        ai.api_dialog_preset = preset.key.to_string();
-                        ai.api_draft_name = preset.name.to_string();
-                        ai.api_draft_base = preset.base.to_string();
-                        ai.api_draft_model = preset.model.to_string();
-                        ai.api_draft_key.clear();
-                    }
+            let is_custom = ai.api_dialog_preset == "custom";
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(!is_custom, "第三方模型提供商")
+                    .on_hover_text("与 DSH 相同的 pi-ai 内置厂商目录（44 家）")
+                    .clicked()
+                    && is_custom
+                {
+                    ai.create_api_draft_default();
                 }
-                let selected_custom = ai.api_dialog_preset == "custom";
-                if ui.selectable_label(selected_custom, "自定义模型 API").clicked() {
-                    ai.api_dialog_error.clear();
-                    ai.api_dialog_preset = "custom".into();
-                    if ai.api_draft_name.trim().is_empty()
-                        || API_PRESETS.iter().any(|p| p.name == ai.api_draft_name)
-                    {
-                        ai.api_draft_name = "自定义 API".into();
-                    }
-                    ai.api_draft_base.clear();
-                    ai.api_draft_model.clear();
-                    ai.api_draft_key.clear();
+                if ui
+                    .selectable_label(is_custom, "自定义模型 API")
+                    .on_hover_text("中转站 / 自部署 / 其他 OpenAI 兼容接口")
+                    .clicked()
+                    && !is_custom
+                {
+                    ai.create_custom_draft();
                 }
             });
-            if let Some(p) = API_PRESETS.iter().find(|p| p.key == ai.api_dialog_preset) {
-                widgets::hint(ui, &t, &format!("预设：{}（{}）；地址与模型可继续修改。", p.name, p.note));
+            ui.add_space(6.0);
+            if !is_custom {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("厂商").size(12.0).color(t.text_weak));
+                    let cur = if dsh_provider(&ai.api_dialog_preset).is_some() {
+                        ai.api_dialog_preset.clone()
+                    } else {
+                        "选择厂商…".to_string()
+                    };
+                    egui::ComboBox::from_id_salt("dsh_provider_select")
+                        .width(320.0)
+                        .selected_text(RichText::new(cur).size(13.0))
+                        .show_ui(ui, |ui| {
+                            for p in DSH_PROVIDERS {
+                                let selected = ai.api_dialog_preset == p.id;
+                                if ui.selectable_label(selected, p.id).clicked() && !selected {
+                                    ai.api_dialog_error.clear();
+                                    ai.api_dialog_preset = p.id.to_string();
+                                    ai.api_draft_name = p.id.to_string();
+                                    ai.api_draft_base = p.base.to_string();
+                                    ai.api_draft_model = p.model.to_string();
+                                    ai.api_draft_key.clear();
+                                }
+                            }
+                        });
+                    widgets::hint(ui, &t, "与 DSH 第三方模型提供商完全一致（44 家，按 DSH 顺序）");
+                });
+                if let Some(p) = dsh_provider(&ai.api_dialog_preset) {
+                    if protocol_supported(p.protocol) {
+                        widgets::hint(
+                            ui,
+                            &t,
+                            &format!(
+                                "DSH 目录：{} · 协议 {}（OpenAI Chat Completions 兼容）；Base URL 与模型来自 DSH 默认值，可继续修改。",
+                                p.id, p.protocol
+                            ),
+                        );
+                    } else {
+                        widgets::error_banner(
+                            ui,
+                            &t,
+                            &format!(
+                                "DSH 中 {} 使用 {} 协议；本软件当前仅实现 OpenAI Chat Completions（openai-completions）。仍可按 DSH 列表添加/保存配置，但实际调用可能失败；请改用兼容中转地址或「自定义模型 API」。",
+                                p.id,
+                                if p.protocol.is_empty() { "专用/原生认证" } else { p.protocol }
+                            ),
+                        );
+                    }
+                    if p.base.is_empty() {
+                        widgets::hint(
+                            ui,
+                            &t,
+                            "该厂商在 DSH 中无固定 API 地址（使用专用认证/端点）；请填写兼容中转 Base URL 后再添加。",
+                        );
+                    }
+                }
             } else {
-                widgets::hint(ui, &t, "自定义模型 API：填写任意 OpenAI 兼容 /v1 地址与模型名。");
+                widgets::hint(
+                    ui,
+                    &t,
+                    "自定义模型 API：填写任意 OpenAI 兼容 /v1 地址与模型名（DSH 同样提供该方式）。",
+                );
             }
             ui.add_space(6.0);
         } else {
@@ -855,23 +914,23 @@ fn show_api_dialog(
                 ui.label(RichText::new("显示名称").size(12.0).color(t.text_weak));
                 ui.add(
                     egui::TextEdit::singleline(&mut ai.api_draft_name)
-                        .desired_width(420.0)
-                        .hint_text("如 DeepSeek / 我的中转 API"),
+                        .desired_width(440.0)
+                        .hint_text("如 deepseek / 我的中转 API"),
                 );
                 ui.end_row();
 
                 ui.label(RichText::new("API Base URL").size(12.0).color(t.text_weak));
                 ui.add(
                     egui::TextEdit::singleline(&mut ai.api_draft_base)
-                        .desired_width(420.0)
-                        .hint_text("https://api.deepseek.com/v1"),
+                        .desired_width(440.0)
+                        .hint_text("https://api.deepseek.com"),
                 );
                 ui.end_row();
 
                 ui.label(RichText::new("模型").size(12.0).color(t.text_weak));
                 ui.add(
                     egui::TextEdit::singleline(&mut ai.api_draft_model)
-                        .desired_width(420.0)
+                        .desired_width(440.0)
                         .hint_text("deepseek-chat / gpt-4o-mini / qwen-plus …"),
                 );
                 ui.end_row();
@@ -880,20 +939,24 @@ fn show_api_dialog(
                 ui.add(
                     egui::TextEdit::singleline(&mut ai.api_draft_key)
                         .password(true)
-                        .desired_width(420.0)
+                        .desired_width(440.0)
                         .hint_text(if ai.remember_api_keys {
                             "已勾选保存 API Key：保存时写入本机 AI配置.json"
                         } else {
-                            "仅本次运行内存，不落盘（可在 API 页勾选保存）"
+                            "仅本次运行内存，不落盘（可在下方勾选保存）"
                         }),
                 );
                 ui.end_row();
             });
         ui.add_space(4.0);
+        ui.checkbox(
+            &mut ai.remember_api_keys,
+            "保存 API Key 到本机（明文，AI配置.json）",
+        );
         widgets::hint(
             ui,
             &t,
-            "API Key 默认只保存在本次运行内存，不写日志/不落盘；只有勾选「保存 API Key 到本机」才会明文写入 AI配置.json。\n添加后会自动启用 API 模式（保留本地勾选），并自动保存配置。",
+            "默认不勾选：API Key 仅本次运行内存，不写日志/不落盘；勾选后明文写入本机 AI配置.json，请只在个人电脑使用。\n添加后会自动设为当前唯一使用的 API 模型（API 单选），保留本地勾选并自动保存配置。",
         );
         if !ai.api_dialog_error.is_empty() {
             widgets::error_banner(ui, &t, &ai.api_dialog_error);
@@ -967,13 +1030,18 @@ fn save_api_draft(ai: &mut AiUi, editing: Option<&str>) -> Result<String, String
             p.base_url = base;
             p.model = model;
             p.api_key = key;
-            p.enabled = true;
             result = Ok(format!("已更新模型供应商 {edit_id}；已自动保存"));
         } else {
             return Err(format!("找不到要编辑的供应商：{edit_id}"));
         }
     } else {
         let is_custom = ai.api_dialog_preset == "custom";
+        // API 模型只能单选：添加/更新预设时先把其它远端全部停用，再把目标设为当前唯一使用。
+        for p in &mut ai.cfg.providers {
+            if p.kind.is_remote() {
+                p.enabled = false;
+            }
+        }
         let existing_idx = if !is_custom {
             ai.cfg
                 .providers
@@ -1021,8 +1089,43 @@ fn save_api_draft(ai: &mut AiUi, editing: Option<&str>) -> Result<String, String
     }
     let local = ai.cfg.mode_local();
     ai.cfg.set_mode(local, true);
+    ai.enforce_single_api();
     ai.config_tab = 1;
     result
+}
+
+/// 选用已安装的本地模型：设为本地 Whisper Provider 的模型路径并启用，保留 API 勾选。
+fn select_local_model(ai: &mut AiUi, root: &Path, file: &str) -> Result<String, String> {
+    let path = ai_store::models_dir(root).join(file);
+    if !path.is_file() {
+        return Err("模型文件不存在（可能已被卸载）".into());
+    }
+    ai.autodetect_tools(root);
+    if !ai
+        .cfg
+        .providers
+        .iter()
+        .any(|p| p.kind == ProviderKind::LocalWhisper)
+    {
+        let mut p = new_provider(ProviderKind::LocalWhisper, &ai.cfg.providers);
+        p.display_name = "本地 Whisper".into();
+        ai.cfg.providers.push(p);
+    }
+    if let Some(p) = ai
+        .cfg
+        .providers
+        .iter_mut()
+        .find(|p| p.kind == ProviderKind::LocalWhisper)
+    {
+        p.model = path.to_string_lossy().to_string();
+        p.enabled = true;
+        if p.display_name.trim().is_empty() {
+            p.display_name = "本地 Whisper".into();
+        }
+    }
+    let api = ai.cfg.mode_api();
+    ai.cfg.set_mode(true, api);
+    Ok(format!("已选用本地模型 {file}；已自动保存"))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1225,41 +1328,6 @@ fn new_provider(kind: ProviderKind, providers: &[ProviderConfig]) -> ProviderCon
     }
 }
 
-/// 在同组（本地组 / API 组）内上移/下移一个 Provider；不跨组，并重排优先级。
-fn move_provider_within_group(
-    providers: &mut Vec<ProviderConfig>,
-    original_idx: usize,
-    up: bool,
-) -> bool {
-    if original_idx >= providers.len() {
-        return false;
-    }
-    let is_remote = providers[original_idx].kind.is_remote();
-    let group: Vec<usize> = providers
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.kind.is_remote() == is_remote)
-        .map(|(i, _)| i)
-        .collect();
-    let Some(pos) = group.iter().position(|&i| i == original_idx) else {
-        return false;
-    };
-    let target_pos = if up {
-        pos.checked_sub(1)
-    } else if pos + 1 < group.len() {
-        Some(pos + 1)
-    } else {
-        None
-    };
-    let Some(target_pos) = target_pos else {
-        return false;
-    };
-    let other = group[target_pos];
-    providers.swap(original_idx, other);
-    ai_panel::renumber_priorities(providers);
-    true
-}
-
 fn fmt_size(bytes: u64) -> String {
     if bytes == 0 {
         return "—".into();
@@ -1366,5 +1434,101 @@ mod tests {
         draft(&mut ai, "X", "https://x.test/v1", "", "k");
         assert!(save_api_draft(&mut ai, None).unwrap_err().contains("模型"));
         assert!(ai.cfg.providers.iter().all(|p| p.kind != ProviderKind::RemoteOpenAi || p.id != "custom-api"));
+    }
+
+    #[test]
+    fn dsh_provider_catalog_matches_dsh_44_in_order() {
+        assert_eq!(DSH_PROVIDERS.len(), 44, "必须与 DSH pi-ai 目录 44 家完全一致");
+        let ids: Vec<&str> = DSH_PROVIDERS.iter().map(|p| p.id).collect();
+        assert_eq!(ids[0], "amazon-bedrock");
+        assert_eq!(ids[1], "ant-ling");
+        assert_eq!(ids[2], "anthropic");
+        assert_eq!(ids[3], "azure");
+        assert_eq!(ids[4], "baseten");
+        assert_eq!(ids[8], "deepseek");
+        assert_eq!(ids[24], "openai");
+        assert_eq!(ids[28], "openrouter");
+        assert_eq!(ids[37], "xai");
+        assert_eq!(ids[43], "zai-coding-cn");
+        for must in ["anthropic", "deepseek", "openai", "google", "openrouter", "xai"] {
+            assert!(ids.contains(&must), "缺少 DSH 厂商 {must}");
+        }
+        assert!(protocol_supported("openai-completions"));
+        assert!(!protocol_supported("anthropic-messages"));
+        let ds = dsh_provider("deepseek").unwrap();
+        assert_eq!(ds.base, "https://api.deepseek.com");
+        assert_eq!(ds.model, "deepseek-flash");
+        assert!(protocol_supported(ds.protocol));
+    }
+
+    #[test]
+    fn api_single_select_on_add_and_edit() {
+        let mut ai = AiUi::default();
+        // 预置默认 OpenAI 也启用，模拟旧配置多选。
+        if let Some(p) = ai.cfg.providers.iter_mut().find(|p| p.id == "remote-openai") {
+            p.enabled = true;
+        }
+        ai.api_dialog_preset = "deepseek".into();
+        draft(&mut ai, "deepseek", "https://api.deepseek.com", "deepseek-flash", "sk-1");
+        save_api_draft(&mut ai, None).unwrap();
+        let sel: Vec<&str> = ai
+            .cfg
+            .providers
+            .iter()
+            .filter(|p| p.kind.is_remote() && p.enabled)
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(sel, vec!["deepseek"], "新增把其它远端自动停用");
+        assert!(ai.cfg.mode_local() && ai.cfg.mode_api(), "保留本地并启用 API");
+
+        ai.api_dialog_preset = "custom".into();
+        draft(&mut ai, "中转", "https://relay.example/v1", "m", "sk-2");
+        save_api_draft(&mut ai, None).unwrap();
+        let sel: Vec<&str> = ai
+            .cfg
+            .providers
+            .iter()
+            .filter(|p| p.kind.is_remote() && p.enabled)
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(sel, vec!["custom-api"], "再次新增仍只保留一个 API");
+
+        // 编辑未选中的 deepseek：不应抢走当前选中的 custom-api。
+        draft(&mut ai, "deepseek2", "https://api.deepseek.com", "deepseek-flash", "sk-3");
+        save_api_draft(&mut ai, Some("deepseek")).unwrap();
+        let sel: Vec<&str> = ai
+            .cfg
+            .providers
+            .iter()
+            .filter(|p| p.kind.is_remote() && p.enabled)
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(sel, vec!["custom-api"]);
+        let ds = ai.cfg.providers.iter().find(|p| p.id == "deepseek").unwrap();
+        assert_eq!(ds.display_name, "deepseek2");
+        assert!(!ds.enabled);
+    }
+
+    #[test]
+    fn local_model_radio_selection_updates_provider() {
+        let dir = std::env::temp_dir().join(format!("wp-ai-local-radio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let md = ai_store::models_dir(&dir);
+        std::fs::create_dir_all(&md).unwrap();
+        std::fs::write(md.join("ggml-tiny.bin"), b"x").unwrap();
+        let mut ai = AiUi::default();
+        ai.cfg.set_mode(true, true);
+        let msg = select_local_model(&mut ai, &dir, "ggml-tiny.bin").unwrap();
+        assert!(msg.contains("ggml-tiny.bin"));
+        let p = ai
+            .cfg
+            .providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::LocalWhisper)
+            .unwrap();
+        assert!(p.enabled);
+        assert!(p.model.ends_with("ggml-tiny.bin"));
+        assert!(ai.cfg.mode_local() && ai.cfg.mode_api(), "保留本地与 API 勾选");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

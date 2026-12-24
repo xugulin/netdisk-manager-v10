@@ -486,6 +486,8 @@ P3 摘要新增 14 项：窗口切分/条数上限、5–10 分钟 clamp、JSON 
 - **API Tab 改为 DSH 风格模型供应商**：紧凑列表 + 「添加模型供应商」弹窗（DeepSeek/OpenAI/通义千问/智谱/Kimi/硅基流动 预设
   或自定义模型 API；编辑/删除/启停/组内排序）。旧的内联 Base URL/模型/Key/超时/重试/分批表单不再显示。
   `ProviderConfig` 新增 `display_name`（旧配置为空时按 base_url/id 推导）。
+- 后续修正：API 页移除概览卡片；**API 模型改为单选**（radio）；添加上限与 DSH 的第三方模型提供商列表完全一致（44 家 pi-ai 厂商，
+  见 `docs/AI配置页.md`）；本地模型商店新增第 7 列「选用」单选已安装模型；API Key 保存选项移入添加/编辑弹窗。
 - 与播放器 AI 面板共用 `app.player.ai`；配置页修改后播放器立即可用（反之亦然）。
 - 持久化：`<数据目录>/AI配置.json`（`wp_core::paths::atomic_write`）；启动时 `load_saved` 后再
   `autodetect_tools` 补空字段。`ProviderConfig.api_key` 仍 `skip_serializing`；只有勾选

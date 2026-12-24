@@ -138,6 +138,24 @@ impl AiUi {
         data_root.join(AI_CONFIG_FILE)
     }
 
+    /// API 模型单选约束：远端（API）Provider 最多只能启用一个；多个启用时保留优先级最高者
+    /// （同优先级取配置顺序靠前的），其余自动停用。本地 Provider 不受影响。
+    pub fn enforce_single_api(&mut self) {
+        let chosen = self
+            .cfg
+            .providers
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.kind.is_remote() && p.enabled)
+            .min_by_key(|(i, p)| (p.priority, *i))
+            .map(|(i, _)| i);
+        for (i, p) in self.cfg.providers.iter_mut().enumerate() {
+            if p.kind.is_remote() {
+                p.enabled = Some(i) == chosen;
+            }
+        }
+    }
+
     /// 从数据目录载入已保存的 AI 配置；文件不存在/损坏时保留当前内存值并返回 false。
     /// - `api_key` 不随 `cfg` 序列化；仅在 `api_keys` 映射中存在时恢复；
     /// - 若本次运行内存里已有同 id Provider 的 Key（且文件没给），优先保留内存 Key。
@@ -167,6 +185,8 @@ impl AiUi {
                 self.cfg = saved.cfg;
                 // 兼容旧配置 / player 面板 offline_only 开关：收敛为规范的本地/API 多选模式。
                 self.cfg.normalize_mode();
+                // API 模型单选：旧配置若启用了多个远端 Provider，只保留优先级最高的一个。
+                self.enforce_single_api();
                 for p in &mut self.cfg.providers {
                     if let Some(k) = saved.api_keys.get(&p.id) {
                         p.api_key = k.clone();
@@ -212,6 +232,8 @@ impl AiUi {
     pub fn save_saved(&mut self, data_root: &Path) -> std::result::Result<PathBuf, String> {
         // 保存前规范化：至少保留一个模型来源，并同步 offline_only/use_api。
         self.cfg.normalize_mode();
+        // API 模型单选约束（防止程序路径/旧配置留下多个启用的远端）。
+        self.enforce_single_api();
         let mut api_keys = BTreeMap::new();
         if self.remember_api_keys {
             for p in &self.cfg.providers {
@@ -940,6 +962,45 @@ mod tests {
         assert_eq!(fmt_elapsed(0), "00:00");
         assert_eq!(fmt_elapsed(65), "01:05");
         assert_eq!(fmt_elapsed(3661), "1:01:01");
+    }
+
+    #[test]
+    fn single_api_enforced_keeps_highest_priority_remote_only() {
+        let mut ai = AiUi::default();
+        // 两个远端都启用：remote-openai (#10) 与新增的 custom (#5)。
+        if let Some(p) = ai.cfg.providers.iter_mut().find(|p| p.id == "remote-openai") {
+            p.enabled = true;
+            p.priority = 10;
+        }
+        ai.cfg.providers.push(ProviderConfig {
+            id: "custom-api".into(),
+            display_name: "custom".into(),
+            kind: ProviderKind::RemoteOpenAi,
+            enabled: true,
+            priority: 5,
+            base_url: "https://relay.example/v1".into(),
+            model: "m".into(),
+            api_key: "k".into(),
+            ..ProviderConfig::default()
+        });
+        ai.enforce_single_api();
+        let enabled_remote: Vec<&str> = ai
+            .cfg
+            .providers
+            .iter()
+            .filter(|p| p.kind.is_remote() && p.enabled)
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(enabled_remote, vec!["custom-api"], "只能保留优先级最高的 API");
+
+        // 没有任何远端启用时，保持全不选（不擅自开启）。
+        for p in ai.cfg.providers.iter_mut().filter(|p| p.kind.is_remote()) {
+            p.enabled = false;
+        }
+        ai.enforce_single_api();
+        assert!(!ai.cfg.providers.iter().any(|p| p.kind.is_remote() && p.enabled));
+        // 本地 Provider 不受影响。
+        assert!(ai.cfg.providers.iter().any(|p| p.kind.is_local() && p.enabled));
     }
 
     #[test]
