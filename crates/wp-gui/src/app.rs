@@ -3308,7 +3308,7 @@ impl eframe::App for App {
         if !player_fullscreen {
             // ── 顶栏：网盘导航 + 账号区
             egui::Panel::top("topbar")
-                .exact_size(theme::size::TOPBAR_H)
+                .exact_size(88.0)
                 .frame(
                     egui::Frame::NONE
                         .fill(self.theme.nav_bg)
@@ -3714,6 +3714,22 @@ impl App {
                 action = Some(TopDriveAction::Switch(i));
             }
         }
+        // 「＋ 添加」：放在网盘实例行末尾（整行可容纳全部实例 + 添加入口）。
+        // 即使一个实例都没有也必须可用，避免“删干净后无法再添加”的死角。
+        ui.add_space(4.0);
+        let plus = ui
+            .add_sized(
+                [64.0, 24.0],
+                egui::Button::new(
+                    egui::RichText::new("＋ 添加").size(12.0).color(t.text_weak),
+                )
+                .fill(t.card)
+                .corner_radius(theme::radius(14)),
+            )
+            .on_hover_text("添加网盘 / 本机（百度 · 夸克 · 光鸭 · 本机 · 演示）");
+        if plus.clicked() {
+            action = Some(TopDriveAction::OpenAddDialog);
+        }
         if let Some(act) = action {
             self.handle_top_action(act);
         }
@@ -3747,16 +3763,13 @@ impl App {
             let name = slot.display().to_string();
             let status = slot.status.clone();
             let quota = slot.account.as_ref().and_then(|a| a.quota);
+            // 先把账号展示字段拷出来，避免后续 menu 回调里借 self 可变时仍持有 slot 借用。
+            let account_view = slot
+                .account
+                .as_ref()
+                .map(|a| (a.display_name.clone(), a.vip.clone()));
             if let Some(q) = quota {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} / {}",
-                        wp_core::util::format_size(q.used),
-                        wp_core::util::format_size(q.total)
-                    ))
-                    .size(11.0)
-                    .color(t.text_weak),
-                );
+                // 容量数字改由左侧账号信息行（图1）统一展示（含已用百分比）；这里只保留进度条。
                 ui.add(
                     egui::ProgressBar::new(q.used_ratio())
                         .desired_width(90.0)
@@ -3811,52 +3824,71 @@ impl App {
                 let id = self.active_drive_id();
                 self.refresh_account(&id);
             }
-            // 「＋ 添加」固定在右侧区域最左端：实例再多也始终可见；左侧溢出实例到此被截断/遮住。
-            ui.add_space(4.0);
-            let plus = ui
-                .add_sized(
-                    [64.0, 24.0],
-                    egui::Button::new(
-                        egui::RichText::new("＋ 添加").size(12.0).color(t.text_weak),
-                    )
-                    .fill(t.card)
-                    .corner_radius(theme::radius(14)),
-                )
-                .on_hover_text("添加网盘 / 本机（百度 · 夸克 · 光鸭 · 本机 · 演示）");
-            if plus.clicked() {
-                self.open_add_drive_dialog();
+            // 图1：账号信息（登录状态 + 账号名 + 容量含已用百分比）放在图2（当前网盘菜单 + 容量条 + 主题）左侧。
+            // 注意当前是 right_to_left 布局：后添加的控件显示在更左边。
+            let (account_status, account_status_color) = match &status {
+                AccountStatus::LoggedIn => ("🟢 已登录", t.success),
+                AccountStatus::ReadOnly(_) => ("🟠 已登录（只读）", t.warning),
+                AccountStatus::Checking => ("⏳ 检查中", t.warning),
+                AccountStatus::LoggedOut => ("🟡 未登录", t.warning),
+                AccountStatus::Failed(_) => ("🔴 状态异常", t.error),
+                AccountStatus::Unknown => ("⚪ 未检查", t.text_weak),
+            };
+            ui.add_space(8.0);
+            if let Some((display_name, vip)) = account_view.as_ref() {
+                if let Some(q) = quota {
+                    ui.label(
+                        egui::RichText::new(q.summary())
+                            .size(11.0)
+                            .color(t.text_weak),
+                    );
+                }
+                let acct_name = if vip.is_empty() {
+                    display_name.clone()
+                } else {
+                    format!("{display_name} · {vip}")
+                };
+                ui.label(
+                    egui::RichText::new(crate::widgets::ellipsis(&acct_name, 28))
+                        .size(12.0)
+                        .color(t.text_weak),
+                );
             }
+            ui.label(
+                egui::RichText::new(account_status)
+                    .size(12.0)
+                    .color(account_status_color),
+            );
         }
     }
 
-    /// 单行顶栏：左侧固定预留右侧账号/容量区，左侧「品牌 + 网盘实例标签」在剩余区域内渲染并裁剪；
-    /// 实例过多时超出的标签直接被右侧区域截断（不再换行、不再盖住右侧组件）。
+    /// 顶部两行（美化版）：
+    /// 第 1 行：品牌（左）+ 账号信息图1（状态 / 账号 / 容量含百分比）+ 当前网盘菜单 / 容量条 / 主题图2（右）；
+    /// 第 2 行：全部网盘实例标签 + ＋添加（独占整行，单开一行显示）。
     fn topbar(&mut self, ui: &mut egui::Ui) {
-        // 必须包在 horizontal 里，两个 allocate 子区才会并排在同一行（否则会上下换行）。
-        ui.horizontal(|ui| {
-            let full_w = ui.available_width();
-            let h = ui.available_height();
-            // 右侧账号/容量/主题 + 固定「＋ 添加」实际约 405px；预留 416px。
-            let right_w = 416.0_f32.min((full_w * 0.48).max(260.0));
-            let left_w = (full_w - right_w - 6.0).max(180.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(left_w, h),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    // 关键：裁剪左侧内容，超出右边界的实例标签不会再绘制到右侧账号区之上。
-                    let clip = ui.clip_rect().intersect(ui.max_rect());
-                    ui.set_clip_rect(clip);
-                    self.topbar_brand(ui);
-                    self.topbar_drives(ui);
-                },
-            );
-            // 右侧账号/容量/主题/添加：后绘制，位于上层，视觉上“盖住”左侧溢出部分。
-            ui.allocate_ui_with_layout(
-                egui::vec2(right_w, h),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| self.topbar_right(ui),
-            );
-        });
+        let full_w = ui.available_width();
+        // 第 1 行：品牌 + 右侧「图1 账号信息 + 图2 当前网盘/容量条/主题」。
+        ui.allocate_ui_with_layout(
+            egui::vec2(full_w, 26.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                self.topbar_brand(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.topbar_right(ui);
+                });
+            },
+        );
+        ui.add_space(2.0);
+        // 第 2 行：网盘实例单开一行（实例极多时在窗口右边界裁剪，不换行、不覆盖第一行）。
+        ui.allocate_ui_with_layout(
+            egui::vec2(full_w, 28.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let clip = ui.clip_rect().intersect(ui.max_rect());
+                ui.set_clip_rect(clip);
+                self.topbar_drives(ui);
+            },
+        );
     }
 
     pub fn open_login_dialog(&mut self) {

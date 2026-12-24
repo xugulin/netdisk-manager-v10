@@ -4,7 +4,7 @@
 //! 渲染结束后统一执行，避免 UI 闭包里持有 `&mut App` 与只读借用的冲突。
 
 use crate::app::{
-    AccountStatus, App, BrowseState, DetailsDialog, Dialog, DirPickerAction, ToastKind, ToolsTab,
+    App, BrowseState, DetailsDialog, Dialog, DirPickerAction, ToastKind, ToolsTab,
 };
 use crate::theme::{self, Theme};
 use crate::widgets;
@@ -108,7 +108,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let Some(slot_idx) = app.slot_idx(&drive_id) else {
         return;
     };
-    let (drive_ok, status, init_error, caps) = {
+    let (drive_ok, _status, init_error, caps) = {
         let slot = &app.drives[slot_idx];
         (
             slot.drive.is_some(),
@@ -133,11 +133,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let mut actions: Vec<Action> = Vec::new();
 
     // ── 路径栏 ───────────────────────────────────────────────
-    // 左侧：导航 + 面包屑；右侧：账号/容量 + 登录状态 + 筛选「⋯」+ 排序。
-    // 账号/容量信息放在筛选「⋯」左边（即用户要求的“⋯ 前面”），不再单独占一行。
+    // 左侧：导航 + 面包屑；右侧：筛选「⋯」+ 排序。（账号/容量信息已上移到顶栏第 1 行）
     ui.horizontal(|ui| {
     let path_full_w = ui.available_width();
-    let path_right_w = (path_full_w * 0.60).clamp(540.0, 640.0);
+    let path_right_w = 210.0_f32.min((path_full_w * 0.3).max(180.0));
     let path_left_w = (path_full_w - path_right_w - 8.0).max(180.0);
     ui.allocate_ui_with_layout(
         egui::vec2(path_left_w, 30.0),
@@ -269,37 +268,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     },
                 );
             let _ = filter_btn.response.on_hover_text("筛选当前目录");
-            ui.add_space(8.0);
-
-            // 账号 / 容量 + 登录状态：位于「⋯」左侧（即筛选按钮前面）
-            if let Some(acc) = app.slot_by_id(&drive_id).and_then(|sl| sl.account.as_ref()) {
-                if let Some(q) = acc.quota {
-                    ui.label(RichText::new(q.summary()).size(11.0).color(t.text_weak));
-                }
-                let name = if acc.vip.is_empty() {
-                    acc.display_name.clone()
-                } else {
-                    format!("{} · {}", acc.display_name, acc.vip)
-                };
-                ui.label(
-                    RichText::new(crate::widgets::ellipsis(&name, 24))
-                        .size(12.0)
-                        .color(t.text_weak),
-                );
-            }
-            let (status_text, color) = match &status {
-                AccountStatus::LoggedIn => ("🟢 已登录", t.success),
-                AccountStatus::ReadOnly(_) => ("🟠 已登录（只读）", t.warning),
-                AccountStatus::LoggedOut => ("🟡 未登录", t.warning),
-                AccountStatus::Checking => ("⏳ 检查中", t.warning),
-                AccountStatus::Failed(e) => (e.as_str(), t.error),
-                AccountStatus::Unknown => ("⚪ 未检查", t.text_weak),
-            };
-            ui.label(
-                RichText::new(crate::widgets::ellipsis(status_text, 50))
-                    .size(12.0)
-                    .color(color),
-            );
         },
     );
     });
