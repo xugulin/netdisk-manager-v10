@@ -60,6 +60,7 @@ fn drive_kind_desc(kind: DriveKind) -> &'static str {
         DriveKind::PikPak => "邮箱/手机/第三方账号登录（内置浏览器，自动导入 OAuth 令牌）+ 令牌 / 登录态 JSON；可多实例",
         DriveKind::Gdrive => "Google 账号登录（内置浏览器，自动导入 Cookie / 令牌）+ Cookie / 令牌；可多实例",
         DriveKind::Pan123 => "内置浏览器登录（扫码/短信/密码均可，自动导入 localStorage 登录态）+ Cookie / 令牌；可多实例",
+        DriveKind::Weiyun => "微信 / QQ 扫码登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Local => "浏览与传输本机文件；单实例（已有则直接切换）",
         DriveKind::Fake => "内存演示数据、无需登录；用于界面与传输演练",
     }
@@ -1124,6 +1125,11 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                          或浏览器登录回传 JSON。\n\
                          推荐用内置浏览器完成 Google 账号登录后自动导入（Cookie 可长期复用）。"
                     }
+                    DriveKind::Weiyun => {
+                        "腾讯微云令牌登录：可粘贴整段 Cookie（含 wyctoken，以及 weiyun_wx_openid / \
+                         openid / skey / p_skey 之一）或浏览器登录回传 JSON。\n\
+                         可用内置浏览器扫码登录后自动导入，无需手工复制。"
+                    }
                     _ => {
                         "光鸭令牌登录：可粘贴 access token，也可粘贴登录接口返回的 JSON（含 access_token/refresh_token）。"
                     }
@@ -1399,6 +1405,8 @@ fn cookie_required(kind: DriveKind) -> (&'static [&'static str], &'static [&'sta
         DriveKind::Gdrive => (&["SAPISID", "SID"], &[]),
         // 123云盘：authorToken（localStorage JWT）是唯一必需凭证；LoginUuid 建议同时提供
         DriveKind::Pan123 => (&["authorToken"], &[]),
+        // 腾讯微云：wyctoken 是 g_tk 与登录票据；身份凭证按登录方式（微信/QQ）不同，由适配器校验
+        DriveKind::Weiyun => (&["wyctoken"], &[]),
         _ => (&[], &[]),
     }
 }
@@ -1429,6 +1437,9 @@ fn cookie_howto(kind: DriveKind) -> &'static str {
         DriveKind::Pan123 => {
             "获取：浏览器登录 yun.123pan.cn → F12 → Application → Local Storage → 复制 authorToken（JWT）与 LoginUuid；也可在「Cookie」页粘贴 authorToken=...; LoginUuid=...，或在「令牌」页直接粘贴 authorToken（可带 Bearer）与 LoginUuid/回传 JSON。"
         }
+        DriveKind::Weiyun => {
+            "获取：浏览器登录 www.weiyun.com → F12 → Application → Cookies → 复制 .weiyun.com 域下全部 Cookie（至少 wyctoken，以及 weiyun_wx_openid / uid_key 或 openid / access_token 或 skey / p_skey）；也可在「令牌」页粘贴整段 Cookie。"
+        }
         _ => "该网盘暂不支持 Cookie 登录。",
     }
 }
@@ -1445,6 +1456,7 @@ fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::PikPak => "https://mypikpak.com/zh-CN",
         DriveKind::Gdrive => "https://drive.google.com/",
         DriveKind::Pan123 => "https://user.123pan.cn/centerlogin?redirect_url=https%3A%2F%2Fyun.123pan.cn%2F%3Fnotoken%3D1&source_page=website",
+        DriveKind::Weiyun => "https://www.weiyun.com/",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -1459,6 +1471,7 @@ fn cookie_placeholder(kind: DriveKind) -> &'static str {
         DriveKind::PikPak => "access_token=eyJ...; refresh_token=os....; deviceid=wdi10....; （凭据 JSON 请用「令牌」页粘贴）",
         DriveKind::Gdrive => "SID=...; HSID=...; SSID=...; APISID=...; SAPISID=...; （可整行粘贴 Cookie: ...；或改用「令牌」页粘贴 ya29. 开头的 access token）",
         DriveKind::Pan123 => "authorToken=eyJ...; LoginUuid=...; （或直接粘贴 authorToken / 浏览器回传 JSON；可整行粘贴 Cookie: ...）",
+        DriveKind::Weiyun => "wyctoken=...; wy_uf=2; weiyun_wx_openid=...; uid_key=...; （可整行粘贴 Cookie: ...）",
         _ => "Cookie",
     }
 }
@@ -1616,6 +1629,14 @@ mod login_tests {
         assert_eq!(c.missing, vec!["authorToken"]);
         let c = cookie_check(DriveKind::Pan123, r#"{"foo":"bar"}"#);
         assert_eq!(c.missing, vec!["authorToken"]);
+        // 腾讯微云：wyctoken 是必填项
+        let c = cookie_check(
+            DriveKind::Weiyun,
+            "wyctoken=1234567890; uin=10001; wy_uf=2; weiyun_wx_openid=o_fake",
+        );
+        assert!(c.missing.is_empty());
+        let c = cookie_check(DriveKind::Weiyun, "wy_uf=2; weiyun_wx_openid=o_fake");
+        assert_eq!(c.missing, vec!["wyctoken"]);
     }
 
     #[test]
@@ -2488,6 +2509,10 @@ fn browser_footer_hint(kind: DriveKind) -> &'static str {
         DriveKind::Pan123 => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入 authorToken / LoginUuid。"
+        }
+        DriveKind::Weiyun => {
+            "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
+             如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
         }
         _ => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\

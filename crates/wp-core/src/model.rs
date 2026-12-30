@@ -29,6 +29,8 @@ pub enum DriveKind {
     Gdrive,
     /// 123云盘（yun.123pan.cn，网页登录态：localStorage authorToken + LoginUuid）
     Pan123,
+    /// 腾讯微云（www.weiyun.com，网页登录态）
+    Weiyun,
     /// 本机文件系统（用于「本机」浏览 / 跨盘对照 / 无账号演练）
     Local,
     /// 假网盘：内存样例数据，演示与测试用
@@ -36,7 +38,7 @@ pub enum DriveKind {
 }
 
 impl DriveKind {
-    pub const ALL: [DriveKind; 12] = [
+    pub const ALL: [DriveKind; 13] = [
         DriveKind::Baidu,
         DriveKind::Quark,
         DriveKind::Guangya,
@@ -47,6 +49,7 @@ impl DriveKind {
         DriveKind::PikPak,
         DriveKind::Gdrive,
         DriveKind::Pan123,
+        DriveKind::Weiyun,
         DriveKind::Local,
         DriveKind::Fake,
     ];
@@ -64,6 +67,7 @@ impl DriveKind {
             DriveKind::PikPak => "pikpak",
             DriveKind::Gdrive => "gdrive",
             DriveKind::Pan123 => "pan123",
+            DriveKind::Weiyun => "weiyun",
             DriveKind::Local => "local",
             DriveKind::Fake => "fake",
         }
@@ -81,6 +85,7 @@ impl DriveKind {
             DriveKind::PikPak => "PikPak",
             DriveKind::Gdrive => "谷歌云盘",
             DriveKind::Pan123 => "123云盘",
+            DriveKind::Weiyun => "腾讯微云",
             DriveKind::Local => "本机",
             DriveKind::Fake => "演示网盘",
         }
@@ -99,6 +104,7 @@ impl DriveKind {
             DriveKind::PikPak => "P",
             DriveKind::Gdrive => "R",
             DriveKind::Pan123 => "1",
+            DriveKind::Weiyun => "W",
             DriveKind::Local => "L",
             DriveKind::Fake => "D",
         }
@@ -117,6 +123,7 @@ impl DriveKind {
             DriveKind::PikPak => [30, 144, 255],
             DriveKind::Gdrive => [66, 133, 244],
             DriveKind::Pan123 => [46, 124, 246],
+            DriveKind::Weiyun => [0, 162, 255],
             DriveKind::Local => [110, 120, 135],
             DriveKind::Fake => [180, 140, 60],
         }
