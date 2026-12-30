@@ -2734,12 +2734,10 @@ impl App {
                         let no_kernel = err.contains("登录内核")
                             || err.contains("找不到内置")
                             || err.contains("未找到内置");
-                        // 联通 / 移动云盘 / PikPak 没有扫码接口：缺内核时不能切到扫码，改切 Cookie 手动入口。
-                        // 联通 / 移动 / 谷歌云盘没有扫码接口：缺内核时不能切到扫码，改切 Cookie 手动入口。
+                        // 联通 / 移动云盘 / PikPak / 谷歌云盘没有扫码接口：缺内核时不能切到扫码，改切 Cookie 手动入口。
                         let is_unicom = self
                             .slot_by_id(&drive)
-                            .map(|s| matches!(s.cfg.kind, DriveKind::Unicom | DriveKind::Yidong | DriveKind::PikPak))
-                            .map(|s| matches!(s.cfg.kind, DriveKind::Unicom | DriveKind::Yidong | DriveKind::Gdrive))
+                            .map(|s| matches!(s.cfg.kind, DriveKind::Unicom | DriveKind::Yidong | DriveKind::PikPak | DriveKind::Gdrive))
                             .unwrap_or(false);
                         if let Some(Dialog::Login(login)) = self.dialog.as_mut() {
                             if login.drive == drive {
@@ -3944,8 +3942,10 @@ impl App {
             let kind_key = slot.cfg.kind.slug().to_string();
             let preferred_raw = self.login_tabs.get(&kind_key).copied();
             let is_xunlei = slot.cfg.kind == DriveKind::Xunlei;
-            let is_unicom = matches!(slot.cfg.kind, DriveKind::Unicom | DriveKind::Yidong | DriveKind::PikPak);
-            let is_unicom = matches!(slot.cfg.kind, DriveKind::Unicom | DriveKind::Yidong | DriveKind::Gdrive);
+            let is_unicom = matches!(
+                slot.cfg.kind,
+                DriveKind::Unicom | DriveKind::Yidong | DriveKind::PikPak | DriveKind::Gdrive
+            );
             // 旧版迅雷登录方式（Qr/Password/Sms）统一映射到新版「迅雷」分类。
             let preferred = match preferred_raw {
                 Some(LoginTab::Qr) | Some(LoginTab::Password) | Some(LoginTab::Sms)

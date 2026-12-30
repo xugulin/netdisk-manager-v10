@@ -34,7 +34,7 @@ pub enum DriveKind {
 }
 
 impl DriveKind {
-    pub const ALL: [DriveKind; 9] = [
+    pub const ALL: [DriveKind; 11] = [
         DriveKind::Baidu,
         DriveKind::Quark,
         DriveKind::Guangya,

@@ -5373,6 +5373,7 @@ dependencies = [
  "wp-drive",
  "wp-drive-baidu",
  "wp-drive-feijipan",
+ "wp-drive-gdrive",
  "wp-drive-guangya",
  "wp-drive-pikpak",
  "wp-drive-quark",
@@ -5463,6 +5464,26 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+ "tokio",
+ "url",
+ "wp-core",
+ "wp-drive",
+ "wp-net",
+]
+
+[[package]]
+name = "wp-drive-gdrive"
+version = "1.0.9"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "percent-encoding",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1",
  "tokio",
  "url",
  "wp-core",
@@ -5627,6 +5648,7 @@ dependencies = [
  "wp-drive",
  "wp-drive-baidu",
  "wp-drive-feijipan",
+ "wp-drive-gdrive",
  "wp-drive-guangya",
  "wp-drive-pikpak",
  "wp-drive-quark",
