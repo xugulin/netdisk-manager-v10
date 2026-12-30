@@ -12,6 +12,7 @@ members = [
     "crates/wp-drive-yidong",
     "crates/wp-drive-feijipan",
     "crates/wp-drive-pikpak",
+    "crates/wp-drive-gdrive",
     "crates/wp-transfer",
     "crates/wp-media",
     "crates/wp-media-mpv",
@@ -43,6 +44,7 @@ wp-drive-unicom = { path = "crates/wp-drive-unicom" }
 wp-drive-yidong = { path = "crates/wp-drive-yidong" }
 wp-drive-feijipan = { path = "crates/wp-drive-feijipan" }
 wp-drive-pikpak = { path = "crates/wp-drive-pikpak" }
+wp-drive-gdrive = { path = "crates/wp-drive-gdrive" }
 wp-transfer = { path = "crates/wp-transfer" }
 wp-media = { path = "crates/wp-media" }
 wp-media-mpv = { path = "crates/wp-media-mpv" }
