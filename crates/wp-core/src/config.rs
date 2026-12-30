@@ -324,6 +324,7 @@ impl Default for AppConfig {
                 DriveConfig::new("feijipan", DriveKind::Feijipan, "小飞机网盘"),
                 DriveConfig::new("pikpak", DriveKind::PikPak, "PikPak"),
                 DriveConfig::new("gdrive", DriveKind::Gdrive, "谷歌云盘"),
+                DriveConfig::new("pan123", DriveKind::Pan123, "123云盘"),
                 DriveConfig::new("local", DriveKind::Local, "本机"),
                 DriveConfig::new("demo", DriveKind::Fake, "演示网盘"),
             ],

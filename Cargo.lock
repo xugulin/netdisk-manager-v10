@@ -5375,6 +5375,7 @@ dependencies = [
  "wp-drive-feijipan",
  "wp-drive-gdrive",
  "wp-drive-guangya",
+ "wp-drive-pan123",
  "wp-drive-pikpak",
  "wp-drive-quark",
  "wp-drive-unicom",
@@ -5508,6 +5509,26 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "wp-core",
+ "wp-drive",
+ "wp-net",
+]
+
+[[package]]
+name = "wp-drive-pan123"
+version = "1.0.9"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "md-5",
+ "percent-encoding",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
  "wp-core",
  "wp-drive",
  "wp-net",
@@ -5650,6 +5671,7 @@ dependencies = [
  "wp-drive-feijipan",
  "wp-drive-gdrive",
  "wp-drive-guangya",
+ "wp-drive-pan123",
  "wp-drive-pikpak",
  "wp-drive-quark",
  "wp-drive-unicom",

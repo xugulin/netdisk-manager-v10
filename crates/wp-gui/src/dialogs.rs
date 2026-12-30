@@ -59,6 +59,7 @@ fn drive_kind_desc(kind: DriveKind) -> &'static str {
         DriveKind::Feijipan => "内置浏览器登录（账号密码 / App 扫码，自动导入 appToken）+ 令牌 / Cookie；可多实例",
         DriveKind::PikPak => "邮箱/手机/第三方账号登录（内置浏览器，自动导入 OAuth 令牌）+ 令牌 / 登录态 JSON；可多实例",
         DriveKind::Gdrive => "Google 账号登录（内置浏览器，自动导入 Cookie / 令牌）+ Cookie / 令牌；可多实例",
+        DriveKind::Pan123 => "内置浏览器登录（扫码/短信/密码均可，自动导入 localStorage 登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Local => "浏览与传输本机文件；单实例（已有则直接切换）",
         DriveKind::Fake => "内存演示数据、无需登录；用于界面与传输演练",
     }
@@ -1098,7 +1099,13 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                     DriveKind::Yidong => {
                         "移动云盘令牌登录：可粘贴整段 Cookie（含 authorization、ud_id、skey）、\
                          Basic 开头的 authorization，或浏览器登录回传 JSON。\n\
-                         可用内置浏览器完成手机短信登录后自动导入，无需手工复制。"
+                        可用内置浏览器完成手机短信登录后自动导入，无需手工复制。"
+                    }
+                    DriveKind::Pan123 => {
+                        "123云盘令牌登录：可粘贴 authorToken（JWT，可带 Bearer 前缀）与 LoginUuid\
+                         （两行或 JSON），也可粘贴整段 Cookie 文本（authorToken=...; LoginUuid=...）\
+                         或浏览器登录回传 JSON。\n\
+                         可用内置浏览器完成登录（扫码/短信/密码均可）后自动导入，无需手工复制。"
                     }
                     DriveKind::Feijipan => {
                         "小飞机网盘令牌登录：可粘贴 appToken（localStorage `disk-pc-vuex` 的 \
@@ -1390,6 +1397,8 @@ fn cookie_required(kind: DriveKind) -> (&'static [&'static str], &'static [&'sta
         DriveKind::PikPak => (&["access_token"], &[]),
         // 谷歌云盘：SAPISID（算 SAPISIDHASH）+ SID（会话）；__Secure-1P/3P 系亦可
         DriveKind::Gdrive => (&["SAPISID", "SID"], &[]),
+        // 123云盘：authorToken（localStorage JWT）是唯一必需凭证；LoginUuid 建议同时提供
+        DriveKind::Pan123 => (&["authorToken"], &[]),
         _ => (&[], &[]),
     }
 }
@@ -1417,6 +1426,9 @@ fn cookie_howto(kind: DriveKind) -> &'static str {
         DriveKind::Gdrive => {
             "获取：内置浏览器登录 drive.google.com 后会自动采集；手工导入时在已登录的浏览器 F12 → Application → Cookies → google.com 域复制 SID、HSID、SSID、APISID、SAPISID（以及 __Secure-1PSID / __Secure-3PSID 等）；也可在「令牌」页粘贴 OAuth access token（ya29. 开头）。"
         }
+        DriveKind::Pan123 => {
+            "获取：浏览器登录 yun.123pan.cn → F12 → Application → Local Storage → 复制 authorToken（JWT）与 LoginUuid；也可在「Cookie」页粘贴 authorToken=...; LoginUuid=...，或在「令牌」页直接粘贴 authorToken（可带 Bearer）与 LoginUuid/回传 JSON。"
+        }
         _ => "该网盘暂不支持 Cookie 登录。",
     }
 }
@@ -1432,6 +1444,7 @@ fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Feijipan => "https://www.feijipan.com/",
         DriveKind::PikPak => "https://mypikpak.com/zh-CN",
         DriveKind::Gdrive => "https://drive.google.com/",
+        DriveKind::Pan123 => "https://user.123pan.cn/centerlogin?redirect_url=https%3A%2F%2Fyun.123pan.cn%2F%3Fnotoken%3D1&source_page=website",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -1445,6 +1458,7 @@ fn cookie_placeholder(kind: DriveKind) -> &'static str {
         DriveKind::Feijipan => "appToken=...; （或直接粘贴 appToken 原值；令牌页也可粘贴）",
         DriveKind::PikPak => "access_token=eyJ...; refresh_token=os....; deviceid=wdi10....; （凭据 JSON 请用「令牌」页粘贴）",
         DriveKind::Gdrive => "SID=...; HSID=...; SSID=...; APISID=...; SAPISID=...; （可整行粘贴 Cookie: ...；或改用「令牌」页粘贴 ya29. 开头的 access token）",
+        DriveKind::Pan123 => "authorToken=eyJ...; LoginUuid=...; （或直接粘贴 authorToken / 浏览器回传 JSON；可整行粘贴 Cookie: ...）",
         _ => "Cookie",
     }
 }
@@ -1479,18 +1493,43 @@ fn parse_cookie_pairs(text: &str) -> Vec<(String, String)> {
 
 fn cookie_check(kind: DriveKind, text: &str) -> CookieCheck {
     let pairs = parse_cookie_pairs(text);
-    let present: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
+    let mut present: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
     let (required, _) = cookie_required(kind);
-    let missing = required
+    let mut missing: Vec<&'static str> = required
         .iter()
         .copied()
         .filter(|r| !present.iter().any(|k| k == r))
         .collect();
+    let mut count = pairs.len();
+    // 123云盘：登录态在 localStorage（authorToken JWT），用户常直接粘贴 JSON 或裸 JWT，
+    // 不是 Cookie 键值对；这里认可这两种形态，避免「导入并校验」被误禁用。
+    if kind == DriveKind::Pan123 && !missing.is_empty() && pan123_token_present(text) {
+        missing.clear();
+        if count == 0 {
+            count = 1;
+            present.push("authorToken".into());
+        }
+    }
     CookieCheck {
-        count: pairs.len(),
+        count,
         present,
         missing,
     }
+}
+
+/// 123云盘：输入是否像 authorToken（JSON 含 token 字段，或裸 JWT）。
+fn pan123_token_present(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.starts_with('{') {
+        return ["authorToken", "author_token", "accessToken", "sso-token", "token"]
+            .iter()
+            .any(|k| t.contains(&format!("\"{k}\"")));
+    }
+    let bare = t.strip_prefix("Bearer ").or_else(|| t.strip_prefix("bearer ")).unwrap_or(t);
+    bare.len() >= 20 && !bare.chars().any(|c| c.is_whitespace() || c == ';' || c == '=')
 }
 
 fn phone_valid(phone: &str) -> bool {
@@ -1560,6 +1599,23 @@ mod login_tests {
         assert_eq!(c.missing, vec!["SAPISID"]);
         let c = cookie_check(DriveKind::Gdrive, "SAPISID=fake-sapisid");
         assert_eq!(c.missing, vec!["SID"]);
+        // 123云盘：authorToken 是必填项；Cookie 文本 / JSON / 裸 JWT 三种输入都要认
+        let c = cookie_check(DriveKind::Pan123, "authorToken=eyJhbGciOiJIUzI1NiJ9.aaaa.bbbb; LoginUuid=0123456789abcdef");
+        assert!(c.missing.is_empty());
+        assert_eq!(c.count, 2);
+        let c = cookie_check(DriveKind::Pan123, "LoginUuid=0123456789abcdef");
+        assert_eq!(c.missing, vec!["authorToken"]);
+        let c = cookie_check(DriveKind::Pan123, r#"{"authorToken":"eyJhbGciOiJIUzI1NiJ9.aaaa.bbbb","LoginUuid":"u"}"#);
+        assert!(c.missing.is_empty());
+        assert_eq!(c.count, 1);
+        let c = cookie_check(DriveKind::Pan123, "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpYXQiOjF9.c2ln");
+        assert!(c.missing.is_empty());
+        let c = cookie_check(DriveKind::Pan123, "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpYXQiOjF9.c2ln");
+        assert!(c.missing.is_empty());
+        let c = cookie_check(DriveKind::Pan123, "not a token");
+        assert_eq!(c.missing, vec!["authorToken"]);
+        let c = cookie_check(DriveKind::Pan123, r#"{"foo":"bar"}"#);
+        assert_eq!(c.missing, vec!["authorToken"]);
     }
 
     #[test]
@@ -2380,6 +2436,12 @@ fn browser_tab_hint(kind: DriveKind) -> &'static str {
              无需手工复制；若页面已导出 access token 也会一并采集。\n\
              也可在「Cookie」页粘贴整段 Cookie，或在「令牌」页粘贴 ya29. 开头的 access token。"
         }
+        DriveKind::Pan123 => {
+            "123云盘网页端支持扫码/短信/密码登录：内置窗口会打开 123 云盘登录页\n\
+             （user.123pan.cn/centerlogin，登录后跳回 yun.123pan.cn），自动读取 localStorage\n\
+             里的 authorToken / LoginUuid 并导入，无需手工复制。\n\
+             也可在「Cookie」页粘贴 authorToken=...; LoginUuid=...，或在「令牌」页粘贴 authorToken（可带 Bearer）/ 回传 JSON。"
+        }
         _ => {
             "百度/夸克「短信登录」在网页风控组件里，纯接口走不通。\n\
              程序自带一个**只用于登录的 Chromium 内核**（不打开你系统里的浏览器），\n\
@@ -2422,6 +2484,10 @@ fn browser_footer_hint(kind: DriveKind) -> &'static str {
         DriveKind::Gdrive => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
+        }
+        DriveKind::Pan123 => {
+            "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
+             如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入 authorToken / LoginUuid。"
         }
         _ => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\

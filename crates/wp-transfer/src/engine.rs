@@ -2304,6 +2304,7 @@ fn default_instance_concurrency(kind: DriveKind) -> usize {
         DriveKind::Feijipan => 4,
         DriveKind::PikPak => 4,
         DriveKind::Gdrive => 4,
+        DriveKind::Pan123 => 4,
         DriveKind::Baidu => 4,
         DriveKind::Quark => 4,
         DriveKind::Local | DriveKind::Fake => 16,
