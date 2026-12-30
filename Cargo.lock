@@ -5373,6 +5373,7 @@ dependencies = [
  "wp-drive",
  "wp-drive-baidu",
  "wp-drive-guangya",
+ "wp-drive-mega",
  "wp-drive-quark",
  "wp-drive-unicom",
  "wp-drive-xunlei",
@@ -5461,6 +5462,29 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "wp-core",
+ "wp-drive",
+ "wp-net",
+]
+
+[[package]]
+name = "wp-drive-mega"
+version = "1.0.9"
+dependencies = [
+ "aes",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "hmac",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
  "wp-core",
  "wp-drive",
  "wp-net",
@@ -5577,6 +5601,7 @@ dependencies = [
  "wp-drive",
  "wp-drive-baidu",
  "wp-drive-guangya",
+ "wp-drive-mega",
  "wp-drive-quark",
  "wp-drive-unicom",
  "wp-drive-xunlei",
