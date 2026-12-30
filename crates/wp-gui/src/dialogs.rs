@@ -56,6 +56,7 @@ fn drive_kind_desc(kind: DriveKind) -> &'static str {
         DriveKind::Xunlei => "手机验证码 / 账号密码 / 微信 / QQ / 迅雷App扫码（内置浏览器）+ 令牌；可多实例",
         DriveKind::Unicom => "手机短信登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Yidong => "手机短信登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
+        DriveKind::Feijipan => "内置浏览器登录（账号密码 / App 扫码，自动导入 appToken）+ 令牌 / Cookie；可多实例",
         DriveKind::Local => "浏览与传输本机文件；单实例（已有则直接切换）",
         DriveKind::Fake => "内存演示数据、无需登录；用于界面与传输演练",
     }
@@ -1097,6 +1098,11 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                          Basic 开头的 authorization，或浏览器登录回传 JSON。\n\
                          可用内置浏览器完成手机短信登录后自动导入，无需手工复制。"
                     }
+                    DriveKind::Feijipan => {
+                        "小飞机网盘令牌登录：可粘贴 appToken（localStorage `disk-pc-vuex` 的 \
+                         common.appToken），也可粘贴 `appToken=...;` 文本或浏览器登录回传 JSON。\n\
+                         可用内置浏览器完成登录（账号密码 / App 扫码）后自动导入，无需手工复制。"
+                    }
                     _ => {
                         "光鸭令牌登录：可粘贴 access token，也可粘贴登录接口返回的 JSON（含 access_token/refresh_token）。"
                     }
@@ -1363,6 +1369,8 @@ fn cookie_required(kind: DriveKind) -> (&'static [&'static str], &'static [&'sta
         DriveKind::Unicom => (&["WoCloud-Web-Token"], &[]),
         // 移动云盘：authorization（Basic base64("pc:手机号:auth_token")）是唯一必需凭证
         DriveKind::Yidong => (&["authorization"], &[]),
+        // 小飞机网盘：appToken（localStorage 的 common.appToken）是唯一必需凭证
+        DriveKind::Feijipan => (&["appToken"], &[]),
         _ => (&[], &[]),
     }
 }
@@ -1381,6 +1389,9 @@ fn cookie_howto(kind: DriveKind) -> &'static str {
         DriveKind::Yidong => {
             "获取：浏览器登录 yun.139.com → F12 → Application → Cookies → 复制 authorization（值为 Basic 开头）与 ud_id（以及 skey 更稳）；也可在「令牌」页粘贴整段 Cookie 或 authorization。"
         }
+        DriveKind::Feijipan => {
+            "获取：浏览器登录 www.feijipan.com → F12 → Application → Local Storage → disk-pc-vuex → 取 common.appToken；也可在「令牌」页粘贴 appToken=... 或 appToken 原值。"
+        }
         _ => "该网盘暂不支持 Cookie 登录。",
     }
 }
@@ -1393,6 +1404,7 @@ fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Xunlei => "https://pan.xunlei.com/",
         DriveKind::Unicom => "https://pan.wo.cn/login",
         DriveKind::Yidong => "https://yun.139.com/w/#/",
+        DriveKind::Feijipan => "https://www.feijipan.com/",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -1403,6 +1415,7 @@ fn cookie_placeholder(kind: DriveKind) -> &'static str {
         DriveKind::Quark => "__pus=...; __kps=...; __uid=...; __puus=...",
         DriveKind::Unicom => "WoCloud-Web-Token=...; （可整行粘贴 Cookie: ...；或改用「令牌」页粘贴 UUID/wocloudinfo）",
         DriveKind::Yidong => "authorization=Basic ...; ud_id=...; skey=...; （可整行粘贴 Cookie: ...）",
+        DriveKind::Feijipan => "appToken=...; （或直接粘贴 appToken 原值；令牌页也可粘贴）",
         _ => "Cookie",
     }
 }
@@ -1497,6 +1510,11 @@ mod login_tests {
         assert!(c.missing.is_empty());
         let c = cookie_check(DriveKind::Yidong, "ud_id=1194164538367249679; skey=abc");
         assert_eq!(c.missing, vec!["authorization"]);
+        // 小飞机网盘：appToken 是必填项
+        let c = cookie_check(DriveKind::Feijipan, "appToken=fake-token-123456");
+        assert!(c.missing.is_empty());
+        let c = cookie_check(DriveKind::Feijipan, "foo=1; bar=2");
+        assert_eq!(c.missing, vec!["appToken"]);
     }
 
     #[test]
@@ -2304,6 +2322,12 @@ fn browser_tab_hint(kind: DriveKind) -> &'static str {
              （authorization / auth_token / skey / ud_id）并导入，无需手工复制。\n\
              也可在「Cookie」页粘贴整段 Cookie，或在「令牌」页粘贴 authorization / 回传 JSON。"
         }
+        DriveKind::Feijipan => {
+            "小飞机网盘需要登录：内置窗口会打开 www.feijipan.com 并弹出登录框，\n\
+             在窗口里用手机号 + 密码，或「小飞机网盘 App」扫码完成登录后，\n\
+             自动读取 localStorage（disk-pc-vuex.common.appToken）并导入，无需手工复制。\n\
+             也可在「Cookie」页粘贴 appToken=...，或在「令牌」页粘贴 appToken / 回传 JSON。"
+        }
         _ => {
             "百度/夸克「短信登录」在网页风控组件里，纯接口走不通。\n\
              程序自带一个**只用于登录的 Chromium 内核**（不打开你系统里的浏览器），\n\
@@ -2334,6 +2358,10 @@ fn browser_footer_hint(kind: DriveKind) -> &'static str {
         DriveKind::Yidong => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
+        }
+        DriveKind::Feijipan => {
+            "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
+             如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页粘贴 appToken 手动导入。"
         }
         _ => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\

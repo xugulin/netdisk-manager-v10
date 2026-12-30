@@ -113,6 +113,8 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Unicom => "https://pan.wo.cn/login",
         // 移动云盘：打开 web 首页；未登录时页面自动展示短信登录框。
         DriveKind::Yidong => "https://yun.139.com/w/#/",
+        // 小飞机网盘：打开官网，随后自动点右上角「登录」弹出登录框（账号密码 / App 扫码）。
+        DriveKind::Feijipan => "https://www.feijipan.com/",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -143,6 +145,8 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         DriveKind::Unicom => &["WoCloud-Web-Token"],
         // 移动云盘主凭证：cookie `authorization`（Basic base64("pc:手机号:auth_token")，非 HttpOnly）
         DriveKind::Yidong => &["authorization"],
+        // 小飞机网盘主凭证：localStorage `disk-pc-vuex.common.appToken`（验收钩子用同名 Cookie 注入）
+        DriveKind::Feijipan => &["appToken"],
         _ => &[],
     }
 }
@@ -156,6 +160,7 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
         DriveKind::Xunlei => d == "xunlei.com" || d.ends_with(".xunlei.com"),
         DriveKind::Unicom => d == "wo.cn" || d.ends_with(".wo.cn"),
         DriveKind::Yidong => d == "139.com" || d.ends_with(".139.com"),
+        DriveKind::Feijipan => d == "feijipan.com" || d.ends_with(".feijipan.com"),
         _ => false,
     }
 }
@@ -322,6 +327,8 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         DriveKind::Unicom => "pan.wo.cn",
         // 移动云盘：登录态 Cookie 在 yun.139.com 域下
         DriveKind::Yidong => "yun.139.com",
+        // 小飞机网盘：登录态在 www 域 localStorage；验收钩子注入同名 Cookie 到 www 域
+        DriveKind::Feijipan => "www.feijipan.com",
         _ => ".localhost",
     };
     for (i, key) in required_cookie_keys(kind).iter().enumerate() {
@@ -2123,6 +2130,58 @@ fn poll_yidong_credentials(ws_url: &str) -> std::result::Result<Option<String>, 
     Ok(Some(value.to_string()))
 }
 
+/// 小飞机网盘网页登录态采集：localStorage `disk-pc-vuex` 的 `common.appToken`
+/// （**不是 Cookie**；页面 `document.cookie` 为空也能登录）。
+///
+/// 就绪判定：`appToken` 非空（未就绪返回空串，Rust 侧继续轮询）。同时带回 `uuid`
+/// 与原始 `cookies`；适配器 `login_cookie` 解析 JSON 后还会调账号接口校准用户信息。
+/// 为兼容验收钩子（`WP_LOGIN_TEST_COOKIES=1` 注入 Cookie），localStorage 无值时回退读 Cookie。
+fn poll_feijipan_credentials(ws_url: &str) -> std::result::Result<Option<String>, String> {
+    let mut s = ws_connect(ws_url)?;
+    let expr = r#"(function(){try{
+      var token = '';
+      var uuid = '';
+      try {
+        var raw = localStorage.getItem('disk-pc-vuex') || '';
+        if (raw) {
+          var st = JSON.parse(raw);
+          var c = (st && st.common) || {};
+          token = c.appToken || '';
+          uuid = c.uuid || '';
+        }
+      } catch(e) { token = ''; }
+      var cookies = '';
+      try { cookies = document.cookie || ''; } catch(e) { cookies = ''; }
+      if (!token) {
+        var m = cookies.match(/(?:^|;\s*)appToken=([^;]*)/);
+        if (m) { try { token = decodeURIComponent(m[1]); } catch(e) { token = m[1]; } }
+      }
+      if (!token) { return ''; }
+      return JSON.stringify({appToken: token, uuid: uuid, cookies: cookies});
+    }catch(e){return '';}})()"#;
+    let result = cdp_call(
+        &mut s,
+        1,
+        "Runtime.evaluate",
+        json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
+    )?;
+    let value = result
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(value) else {
+        return Ok(None);
+    };
+    if !v.is_object() {
+        return Ok(None);
+    }
+    Ok(Some(value.to_string()))
+}
+
 /// 百度补偿导航策略：**只在登录已发生（有 BDUSS）但还缺 pan 域 STOKEN 时**导航，
 /// 且总次数有上限。登录前绝不能导航——会把用户正在填的短信/密码表单刷掉。
 fn should_nudge_pan(cookies: &[CdpCookie], nudges_done: u32) -> bool {
@@ -2295,6 +2354,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请使用手机短信登录移动云盘（yun.139.com），成功后自动导入并回到本程序"
         )));
+    } else if matches!(kind, DriveKind::Feijipan) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请在小飞机网盘（www.feijipan.com）弹出的登录框里用手机号+密码或 App 扫码登录，成功后自动导入并回到本程序"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -2373,6 +2436,8 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                     poll_unicom_credentials(&ws)
                 } else if matches!(kind, DriveKind::Yidong) {
                     poll_yidong_credentials(&ws)
+                } else if matches!(kind, DriveKind::Feijipan) {
+                    poll_feijipan_credentials(&ws)
                 } else {
                     poll_cookies(&ws, kind)
                 };
@@ -2536,6 +2601,18 @@ mod tests {
             assert!(!cookie_domain_matches(DriveKind::Yidong, d), "不应匹配 {d}");
         }
         assert_eq!(required_cookie_keys(DriveKind::Yidong), &["authorization"]);
+    }
+
+    #[test]
+    fn feijipan_login_url_domain_and_cookie_keys() {
+        assert_eq!(login_url(DriveKind::Feijipan), "https://www.feijipan.com/");
+        for d in ["feijipan.com", ".feijipan.com", "www.feijipan.com", "api.feijipan.com", ".api.feijipan.com"] {
+            assert!(cookie_domain_matches(DriveKind::Feijipan, d), "应匹配 {d}");
+        }
+        for d in ["notfeijipan.com", "feijipan.com.evil.com", "139.com", "baidu.com"] {
+            assert!(!cookie_domain_matches(DriveKind::Feijipan, d), "不应匹配 {d}");
+        }
+        assert_eq!(required_cookie_keys(DriveKind::Feijipan), &["appToken"]);
     }
 
     #[test]
