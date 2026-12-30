@@ -115,6 +115,7 @@ fn real_main() -> i32 {
         DriveKind::Gdrive => wp_drive_gdrive::create(init),
         DriveKind::Pan123 => wp_drive_pan123::create(init),
         DriveKind::Weiyun => wp_drive_weiyun::create(init),
+        DriveKind::Ctfile => wp_drive_ctfile::create(init),
         DriveKind::Local => wp_drive::local::create(init),
         DriveKind::Fake => wp_drive::fake::create(init),
     };

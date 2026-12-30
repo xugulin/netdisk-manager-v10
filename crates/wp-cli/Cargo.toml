@@ -23,6 +23,7 @@ wp-drive-pikpak.workspace = true
 wp-drive-gdrive.workspace = true
 wp-drive-pan123.workspace = true
 wp-drive-weiyun.workspace = true
+wp-drive-ctfile.workspace = true
 wp-stream.workspace = true
 wp-transfer.workspace = true
 reqwest.workspace = true

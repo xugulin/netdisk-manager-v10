@@ -24,6 +24,7 @@ fn kind_options() -> Vec<(String, String, DriveKind)> {
         ("gdrive".into(), "谷歌云盘".into(), DriveKind::Gdrive),
         ("pan123".into(), "123云盘".into(), DriveKind::Pan123),
         ("weiyun".into(), "腾讯微云".into(), DriveKind::Weiyun),
+        ("ctfile".into(), "城通网盘".into(), DriveKind::Ctfile),
     ]
 }
 

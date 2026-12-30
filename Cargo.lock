@@ -5372,6 +5372,7 @@ dependencies = [
  "wp-core",
  "wp-drive",
  "wp-drive-baidu",
+ "wp-drive-ctfile",
  "wp-drive-feijipan",
  "wp-drive-gdrive",
  "wp-drive-guangya",
@@ -5444,6 +5445,24 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "wp-core",
+ "wp-drive",
+ "wp-net",
+]
+
+[[package]]
+name = "wp-drive-ctfile"
+version = "1.0.9"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "md-5",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
  "wp-core",
  "wp-drive",
  "wp-net",
@@ -5688,6 +5707,7 @@ dependencies = [
  "wp-danmaku",
  "wp-drive",
  "wp-drive-baidu",
+ "wp-drive-ctfile",
  "wp-drive-feijipan",
  "wp-drive-gdrive",
  "wp-drive-guangya",

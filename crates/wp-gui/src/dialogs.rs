@@ -61,6 +61,7 @@ fn drive_kind_desc(kind: DriveKind) -> &'static str {
         DriveKind::Gdrive => "Google 账号登录（内置浏览器，自动导入 Cookie / 令牌）+ Cookie / 令牌；可多实例",
         DriveKind::Pan123 => "内置浏览器登录（扫码/短信/密码均可，自动导入 localStorage 登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Weiyun => "微信 / QQ 扫码登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
+        DriveKind::Ctfile => "邮箱/手机号/扫码登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Local => "浏览与传输本机文件；单实例（已有则直接切换）",
         DriveKind::Fake => "内存演示数据、无需登录；用于界面与传输演练",
     }
@@ -1130,6 +1131,12 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                          openid / skey / p_skey 之一）或浏览器登录回传 JSON。\n\
                          可用内置浏览器扫码登录后自动导入，无需手工复制。"
                     }
+                    DriveKind::Ctfile => {
+                        "城通网盘令牌登录：可粘贴整段 Cookie（含 ctfile_session、ct_uid）、\
+                         单独的 ctfile_session（64 位 hex，刷新令牌）或 Bearer 访问令牌，\
+                         也可粘贴浏览器登录回传 JSON。\n\
+                         可用内置浏览器完成网页登录后自动导入，无需手工复制。"
+                    }
                     _ => {
                         "光鸭令牌登录：可粘贴 access token，也可粘贴登录接口返回的 JSON（含 access_token/refresh_token）。"
                     }
@@ -1407,6 +1414,8 @@ fn cookie_required(kind: DriveKind) -> (&'static [&'static str], &'static [&'sta
         DriveKind::Pan123 => (&["authorToken"], &[]),
         // 腾讯微云：wyctoken 是 g_tk 与登录票据；身份凭证按登录方式（微信/QQ）不同，由适配器校验
         DriveKind::Weiyun => (&["wyctoken"], &[]),
+        // 城通：ctfile_session（HttpOnly，刷新令牌）是唯一必需凭证；ct_uid 等由浏览器一并带回
+        DriveKind::Ctfile => (&["ctfile_session"], &[]),
         _ => (&[], &[]),
     }
 }
@@ -1440,6 +1449,9 @@ fn cookie_howto(kind: DriveKind) -> &'static str {
         DriveKind::Weiyun => {
             "获取：浏览器登录 www.weiyun.com → F12 → Application → Cookies → 复制 .weiyun.com 域下全部 Cookie（至少 wyctoken，以及 weiyun_wx_openid / uid_key 或 openid / access_token 或 skey / p_skey）；也可在「令牌」页粘贴整段 Cookie。"
         }
+        DriveKind::Ctfile => {
+            "获取：浏览器登录 www.ctfile.com/login（登录后进入 drive.ctfile.com）→ F12 → Application → Cookies → 复制 ctfile_session（HttpOnly，64 位 hex）与 ct_uid 等整段 Cookie；也可在「令牌」页粘贴 ctfile_session 或整段 Cookie。"
+        }
         _ => "该网盘暂不支持 Cookie 登录。",
     }
 }
@@ -1457,6 +1469,7 @@ fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Gdrive => "https://drive.google.com/",
         DriveKind::Pan123 => "https://user.123pan.cn/centerlogin?redirect_url=https%3A%2F%2Fyun.123pan.cn%2F%3Fnotoken%3D1&source_page=website",
         DriveKind::Weiyun => "https://www.weiyun.com/",
+        DriveKind::Ctfile => "https://www.ctfile.com/login",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -1472,6 +1485,7 @@ fn cookie_placeholder(kind: DriveKind) -> &'static str {
         DriveKind::Gdrive => "SID=...; HSID=...; SSID=...; APISID=...; SAPISID=...; （可整行粘贴 Cookie: ...；或改用「令牌」页粘贴 ya29. 开头的 access token）",
         DriveKind::Pan123 => "authorToken=eyJ...; LoginUuid=...; （或直接粘贴 authorToken / 浏览器回传 JSON；可整行粘贴 Cookie: ...）",
         DriveKind::Weiyun => "wyctoken=...; wy_uf=2; weiyun_wx_openid=...; uid_key=...; （可整行粘贴 Cookie: ...）",
+        DriveKind::Ctfile => "ctfile_session=...; ct_uid=...; ctfile_session_pref=...; （可整行粘贴 Cookie: ...）",
         _ => "Cookie",
     }
 }
@@ -1637,6 +1651,14 @@ mod login_tests {
         assert!(c.missing.is_empty());
         let c = cookie_check(DriveKind::Weiyun, "wy_uf=2; weiyun_wx_openid=o_fake");
         assert_eq!(c.missing, vec!["wyctoken"]);
+        // 城通网盘：ctfile_session 是必填项（HttpOnly 刷新令牌）
+        let c = cookie_check(
+            DriveKind::Ctfile,
+            "ctfile_session=fake_session_64hex; ct_uid=fakeuid; ctfile_session_pref=3885504",
+        );
+        assert!(c.missing.is_empty());
+        let c = cookie_check(DriveKind::Ctfile, "ct_uid=fakeuid; ctfile_session_pref=1");
+        assert_eq!(c.missing, vec!["ctfile_session"]);
     }
 
     #[test]
@@ -2463,6 +2485,12 @@ fn browser_tab_hint(kind: DriveKind) -> &'static str {
              里的 authorToken / LoginUuid 并导入，无需手工复制。\n\
              也可在「Cookie」页粘贴 authorToken=...; LoginUuid=...，或在「令牌」页粘贴 authorToken（可带 Bearer）/ 回传 JSON。"
         }
+        DriveKind::Ctfile => {
+            "城通网盘网页端支持邮箱/手机号/扫码登录：内置窗口会打开 www.ctfile.com/login，\n\
+             在窗口里完成登录（登录后跳转 drive.ctfile.com），自动读取登录 Cookie\n\
+             （ctfile_session / ct_uid / ctfile_session_pref 等）并导入，无需手工复制。\n\
+             也可在「Cookie」页粘贴整段 Cookie，或在「令牌」页粘贴 ctfile_session / 回传 JSON。"
+        }
         _ => {
             "百度/夸克「短信登录」在网页风控组件里，纯接口走不通。\n\
              程序自带一个**只用于登录的 Chromium 内核**（不打开你系统里的浏览器），\n\
@@ -2511,6 +2539,10 @@ fn browser_footer_hint(kind: DriveKind) -> &'static str {
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入 authorToken / LoginUuid。"
         }
         DriveKind::Weiyun => {
+            "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
+             如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
+        }
+        DriveKind::Ctfile => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
         }
