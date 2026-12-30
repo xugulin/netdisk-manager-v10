@@ -113,6 +113,9 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Unicom => "https://pan.wo.cn/login",
         // 移动云盘：打开 web 首页；未登录时页面自动展示短信登录框。
         DriveKind::Yidong => "https://yun.139.com/w/#/",
+        // OneDrive：直接打开登录页（登录表单在 odc.officeapps.live.com 的 iframe 里；
+        // 微软账号 2FA 可能在新标签页打开，登录后进入 onedrive.live.com 主页）。
+        DriveKind::OneDrive => "https://onedrive.live.com/login",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -143,6 +146,9 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         DriveKind::Unicom => &["WoCloud-Web-Token"],
         // 移动云盘主凭证：cookie `authorization`（Basic base64("pc:手机号:auth_token")，非 HttpOnly）
         DriveKind::Yidong => &["authorization"],
+        // OneDrive 登录态主凭证是 OAuth 令牌（Graph access_token + refresh_token，存 MSAL 缓存），
+        // 由专用 `poll_onedrive_credentials` 解出；这里列出会话 Cookie `FedAuth` 作为「已登录」标记。
+        DriveKind::OneDrive => &["FedAuth"],
         _ => &[],
     }
 }
@@ -156,6 +162,14 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
         DriveKind::Xunlei => d == "xunlei.com" || d.ends_with(".xunlei.com"),
         DriveKind::Unicom => d == "wo.cn" || d.ends_with(".wo.cn"),
         DriveKind::Yidong => d == "139.com" || d.ends_with(".139.com"),
+        // 微软账号：登录会话在 .live.com（WLSSC 等）与 onedrive.live.com（FedAuth）；
+        // MSAL 令牌刷新在 login.microsoftonline.com。
+        DriveKind::OneDrive => {
+            d == "live.com"
+                || d.ends_with(".live.com")
+                || d == "microsoftonline.com"
+                || d.ends_with(".microsoftonline.com")
+        }
         _ => false,
     }
 }
@@ -322,6 +336,8 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         DriveKind::Unicom => "pan.wo.cn",
         // 移动云盘：登录态 Cookie 在 yun.139.com 域下
         DriveKind::Yidong => "yun.139.com",
+        // OneDrive：会话 Cookie 在 onedrive.live.com 域下
+        DriveKind::OneDrive => "onedrive.live.com",
         _ => ".localhost",
     };
     for (i, key) in required_cookie_keys(kind).iter().enumerate() {
@@ -2065,6 +2081,159 @@ fn poll_unicom_credentials(ws_url: &str) -> std::result::Result<Option<String>, 
     Ok(Some(value.to_string()))
 }
 
+/// OneDrive 网页登录态采集：在页面内用 WebCrypto 解出 MSAL.js v5 的加密令牌缓存。
+///
+/// 网页版登录后 `localStorage` 里是 `msal.3|…|accesstoken|…` 条目（`{id,nonce,data}`），
+/// 加密密钥在非 HttpOnly cookie `msal.cache.encryption`（`{id,key}`，key=base64url 原始 32 字节）：
+/// HKDF-SHA256(baseKey, salt=nonce, info=clientId) → AES-256-GCM（12 字节全零 IV）解密 `data`。
+/// 同时取：
+/// * Graph `access_token`（key 含 `graph.microsoft.com`）→ `graph.microsoft.com/v1.0`；
+/// * `onedrive_implicit.access`（EwAo…）→ 回收站 `_api/v2.1`；
+/// * `refresh_token`（M.…）→ 两份令牌的续期。
+///
+/// 就绪判定：Graph access_token 与 refresh_token 都存在 → 返回登录回传 JSON；否则空串（继续轮询）。
+/// 页面不在 onedrive.live.com（/login、2FA 标签页）或尚未登录时返回空串。
+fn poll_onedrive_credentials(ws_url: &str) -> std::result::Result<Option<String>, String> {
+    let mut s = ws_connect(ws_url)?;
+    let expr = r#"(function(){try{
+      var encRaw = "";
+      var cparts = (document.cookie || "").split("; ");
+      for (var i = 0; i < cparts.length; i++) {
+        if (cparts[i].indexOf("msal.cache.encryption=") === 0) {
+          encRaw = decodeURIComponent(cparts[i].substring("msal.cache.encryption=".length));
+        }
+      }
+      if (!encRaw) { return ""; }
+      var enc = JSON.parse(encRaw);
+      if (!enc || !enc.key || !enc.id) { return ""; }
+      function b64u(v) {
+        var t = String(v).replace(/-/g, "+").replace(/_/g, "/");
+        while (t.length % 4) { t += "="; }
+        var bin = atob(t);
+        var arr = new Uint8Array(bin.length);
+        for (var j = 0; j < bin.length; j++) { arr[j] = bin.charCodeAt(j); }
+        return arr;
+      }
+      var accKey = "", impKey = "", refKey = "";
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (k.indexOf("msal.3|") !== 0) { continue; }
+        if (k.indexOf("|accesstoken|") >= 0 && k.indexOf("graph.microsoft.com") >= 0) { accKey = k; }
+        if (k.indexOf("|accesstoken|") >= 0 && k.indexOf("onedrive_implicit.access") >= 0) { impKey = k; }
+        if (k.indexOf("|refreshtoken|") >= 0) { refKey = k; }
+      }
+      if (!accKey || !refKey) { return ""; }
+      return (async function(){
+        var CLIENT = "865367a6-9c28-4844-88ce-259d34dbabae";
+        var baseKey = await crypto.subtle.importKey("raw", b64u(enc.key), {name:"HKDF"}, false, ["deriveKey"]);
+        async function dec(k) {
+          var o = JSON.parse(localStorage.getItem(k) || "null");
+          if (!o || typeof o !== "object") { throw new Error("bad entry"); }
+          if (!o.data || !o.nonce) { return o; }
+          if (o.id && o.id !== enc.id) { throw new Error("cache id mismatch"); }
+          var nonce = b64u(o.nonce);
+          var ctx = k.indexOf(CLIENT) >= 0 ? CLIENT : "";
+          var dk = await crypto.subtle.deriveKey(
+            {name:"HKDF", salt:nonce, hash:"SHA-256", info:new TextEncoder().encode(ctx)},
+            baseKey, {name:"AES-GCM", length:256}, false, ["decrypt"]);
+          var pt = await crypto.subtle.decrypt({name:"AES-GCM", iv:new Uint8Array(12)}, dk, b64u(o.data));
+          return JSON.parse(new TextDecoder().decode(pt));
+        }
+        var a = await dec(accKey);
+        var r = await dec(refKey);
+        var im = impKey ? await dec(impKey) : null;
+        if (!a || !a.secret || !r || !r.secret) { return ""; }
+        return JSON.stringify({
+          access_token: a.secret,
+          refresh_token: r.secret,
+          onedrive_token: (im && im.secret) || "",
+          graph_expires_on: a.expiresOn || 0,
+          onedrive_expires_on: (im && im.expiresOn) || 0,
+          account_id: a.homeAccountId || "",
+          client_id: a.clientId || CLIENT
+        });
+      })();
+    }catch(e){ return ""; }})()"#;
+    let result = cdp_call(
+        &mut s,
+        1,
+        "Runtime.evaluate",
+        json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
+    )?;
+    let value = result
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(value) else {
+        return Ok(None);
+    };
+    let has_acc = v
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(|x| !x.is_empty())
+        .unwrap_or(false);
+    let has_ref = v
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(|x| !x.is_empty())
+        .unwrap_or(false);
+    if has_acc && has_ref {
+        Ok(Some(value.to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
+/// OneDrive 专用 target 选择：优先 `onedrive.live.com` 的**已登录应用页**（不是 /login）；
+/// 只有登录页 / 2FA 标签页时退回任意页面（此时轮询解不出令牌，继续等用户完成登录）。
+fn wait_onedrive_target(
+    port: u16,
+    timeout: Duration,
+) -> std::result::Result<(String, String), String> {
+    let start = Instant::now();
+    let mut last_err = String::new();
+    while start.elapsed() < timeout {
+        match cdp_http_json(port, "/json/list") {
+            Ok(Value::Array(list)) => {
+                let mut fallback: Option<(String, String)> = None;
+                for t in list {
+                    let ty = t.get("type").and_then(Value::as_str).unwrap_or("");
+                    let ws = t
+                        .get("webSocketDebuggerUrl")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if ty != "page" || ws.is_empty() {
+                        continue;
+                    }
+                    let url = t
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if url.contains("onedrive.live.com") && !url.contains("/login") {
+                        return Ok((url, ws.to_string()));
+                    }
+                    if fallback.is_none() {
+                        fallback = Some((url, ws.to_string()));
+                    }
+                }
+                if let Some(f) = fallback {
+                    return Ok(f);
+                }
+                last_err = "调试端口暂无页面 target".into();
+            }
+            Ok(_) => last_err = "调试端口返回非页面列表".into(),
+            Err(e) => last_err = e,
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!("等待浏览器调试端口超时：{last_err}"))
+}
+
 /// 移动云盘网页登录态采集：cookie `authorization`（非 HttpOnly，`document.cookie` 可读）
 /// 是业务接口唯一必需凭证；同时带回 `auth_token` / `skey` / `ud_id` / 手机号（由
 /// `ORCHES-I-ACCOUNT-ENCRYPT` base64 解出）/ 展示名，交给适配器 `login_cookie` 解析。
@@ -2295,6 +2464,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请使用手机短信登录移动云盘（yun.139.com），成功后自动导入并回到本程序"
         )));
+    } else if matches!(kind, DriveKind::OneDrive) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请登录微软账号（OneDrive；可能需要在新标签页完成 Authenticator/验证码确认），进入 OneDrive 主页后自动导入登录态"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -2333,7 +2506,12 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         if Instant::now() > deadline {
             break Err("等待登录超时（5 分钟），请重试".into());
         }
-        match wait_page_target(port, Duration::from_secs(3)) {
+        let target = if matches!(kind, DriveKind::OneDrive) {
+            wait_onedrive_target(port, Duration::from_secs(3))
+        } else {
+            wait_page_target(port, Duration::from_secs(3))
+        };
+        match target {
             Ok((url, ws)) => {
                 if !url.is_empty() {
                     wp_core::log_info!("界面", "内置登录窗口：当前页面 {url}");
@@ -2373,6 +2551,8 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                     poll_unicom_credentials(&ws)
                 } else if matches!(kind, DriveKind::Yidong) {
                     poll_yidong_credentials(&ws)
+                } else if matches!(kind, DriveKind::OneDrive) {
+                    poll_onedrive_credentials(&ws)
                 } else {
                     poll_cookies(&ws, kind)
                 };
@@ -2536,6 +2716,27 @@ mod tests {
             assert!(!cookie_domain_matches(DriveKind::Yidong, d), "不应匹配 {d}");
         }
         assert_eq!(required_cookie_keys(DriveKind::Yidong), &["authorization"]);
+    }
+
+    #[test]
+    fn onedrive_login_url_domain_and_cookie_keys() {
+        assert_eq!(login_url(DriveKind::OneDrive), "https://onedrive.live.com/login");
+        for d in [
+            "live.com",
+            ".live.com",
+            "onedrive.live.com",
+            ".onedrive.live.com",
+            "login.live.com",
+            "login.microsoftonline.com",
+        ] {
+            assert!(cookie_domain_matches(DriveKind::OneDrive, d), "应匹配 {d}");
+        }
+        for d in ["notlive.com", "live.com.evil.com", "example.com", "139.com", "baidu.com"] {
+            assert!(!cookie_domain_matches(DriveKind::OneDrive, d), "不应匹配 {d}");
+        }
+        // 主凭证是 OAuth 令牌；FedAuth 只是会话已建立的标记
+        assert_eq!(required_cookie_keys(DriveKind::OneDrive), &["FedAuth"]);
+        assert!(!poll_onedrive_credentials("ws://127.0.0.1:1/none").is_ok());
     }
 
     #[test]

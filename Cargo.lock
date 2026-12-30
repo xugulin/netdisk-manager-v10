@@ -5373,6 +5373,7 @@ dependencies = [
  "wp-drive",
  "wp-drive-baidu",
  "wp-drive-guangya",
+ "wp-drive-onedrive",
  "wp-drive-quark",
  "wp-drive-unicom",
  "wp-drive-xunlei",
@@ -5461,6 +5462,23 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "wp-core",
+ "wp-drive",
+ "wp-net",
+]
+
+[[package]]
+name = "wp-drive-onedrive"
+version = "1.0.9"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
  "wp-core",
  "wp-drive",
  "wp-net",
@@ -5577,6 +5595,7 @@ dependencies = [
  "wp-drive",
  "wp-drive-baidu",
  "wp-drive-guangya",
+ "wp-drive-onedrive",
  "wp-drive-quark",
  "wp-drive-unicom",
  "wp-drive-xunlei",
