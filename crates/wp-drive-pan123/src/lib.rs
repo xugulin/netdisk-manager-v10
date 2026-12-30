@@ -501,7 +501,8 @@ mod tests {
 
     #[test]
     fn create_exposes_identity_and_caps() {
-        let d = create(init("create")).unwrap();
+        let i = init("create");
+        let d = create(i.clone()).unwrap();
         assert_eq!(d.kind(), DriveKind::Pan123);
         assert_eq!(d.id(), "pan123_test");
         assert_eq!(d.name(), "123云盘测试");
@@ -514,7 +515,7 @@ mod tests {
         assert!(!c.share_info && !c.share_save);
         assert!(c.auth.browser && c.auth.cookie && c.auth.token);
         assert!(!c.auth.qr && !c.auth.sms && !c.auth.password);
-        let _ = std::fs::remove_dir_all(init("x").data_dir);
+        let _ = std::fs::remove_dir_all(&i.data_dir);
     }
 
     #[test]
