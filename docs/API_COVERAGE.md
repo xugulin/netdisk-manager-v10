@@ -294,7 +294,7 @@
 | 云添加（离线下载/BT） | ❌ | 网页端无对应接口 |
 | 其它 | — | 会员等级走 member/business 域未接入（`vip` 留空）；`/v2/file/get_path` 等未使用；目录内分类查询按 bundle 逆向未单独验证 |
 
-## 8. OneDrive（2026-12-31 新增，`crates/wp-drive-onedrive/`）
+## 9. OneDrive（2026-12-31 新增，`crates/wp-drive-onedrive/`）
 
 > 本节的完整协议细节见 [OneDrive 适配器](OneDrive适配器.md)；这里只列与统一 `Drive` trait 的对照。
 
@@ -315,7 +315,7 @@
 | 云添加（离线下载/BT） | ❌ | OneDrive 无此功能 |
 | 其它 | — | 令牌跨用 401（Graph token ≠ 隐式令牌）；refresh_token 轮换；个人保管库作为普通目录出现；AAD 组织账号未适配 |
 
-## 8. UC网盘（2026-12-31 新增，`crates/wp-drive-uc/`）
+## 10. UC网盘（2026-12-31 新增，`crates/wp-drive-uc/`）
 
 > 完整协议细节见 [UC网盘适配器](UC网盘适配器.md)；这里只列与统一 `Drive` trait 的对照。
 > 真机验证（内置浏览器登录后真实账号 E2E）：列目录/stat/建目录/重命名/删除/移动/复制、小文件+5MiB 多分片上传、直链、下载逐字节一致、搜索、分类、缩略图、分享创建/列表/解析/取消、回收站列表/恢复/彻底删除。
@@ -337,3 +337,154 @@
 | 云添加（离线下载/BT） | ❌ | `offline/download/*` 需 `X-U-Content-Encoding: wg` + 前端加密 body，未逆清不伪造 |
 | 深度回收站 | ❌ | `file/deep_recycle/*` 不接入 |
 | 视频播放 | 🟡 | `file/v2/play` 仅作 23018 下载兜底，未做播放器验证 |
+
+## 11. 123云盘（2026-12-31 新增，`crates/wp-drive-pan123/`）
+
+> 完整协议见 [123云盘适配器](123云盘适配器.md)。API `https://api.123278.com/b/api/`（回退 `api.123panapi.com/.cn`）；`Authorization: Bearer <authorToken>`（来自 localStorage `authorToken` + `LoginUuid`）；每个业务请求带 `dykey` 动态参数（参数名=crc32(时间数字映射)，值=`时间戳-随机-crc32`，真机逐字节校验一致）。
+
+| 能力 | 123云盘 | 说明 |
+|---|---|---|
+| 登录 | ✅ 内置浏览器（默认，扫码/短信/密码）+ Cookie/令牌 | 采集 `authorToken`/`LoginUuid` |
+| 账号信息 / 容量 | ✅ | `user/info`；`SpaceUsed/SpacePermanent/UID/Nickname/Passport` |
+| 列目录 / stat / 建目录 / 重命名 / 删除 / 移动 / 复制 | ✅ ×7 | `file/list/new`、`file/rename`、`file/trash`、`file/mod_pid` 等 |
+| 上传 | ✅ | `file/upload_request` → S3 预签名 PUT → `file/upload_complete`；秒传（0 字节命中）；17MB 两分片；同名覆盖；旧文件进回收站 |
+| 下载 / 直链 | ✅ | `v2/file/download_info`（Range 206，逐字节一致） |
+| 搜索 | ✅ | 服务端搜索；索引约 2–3 秒延迟 |
+| 分类浏览 | ✅ | `caps.categories=true`（见适配器文档） |
+| 分享：创建 / 列表 / 取消 | ✅ / ✅ / ✅ | `share/create`、`share/list` 等 |
+| 分享校验 / 转存 | ❌ / ❌ | 分享页另一套协议未逆向；`caps.share_info/share_save=false` |
+| 回收站：列表 / 恢复 / 彻底删除 / 清空 | ✅ / ✅ / ✅ / ✅ | `file/trash` 等 |
+| 上传记录 / 云添加 | ❌ / ❌ | 未验证/无接口，`caps=false` |
+
+## 12. 天翼云盘（2026-12-31 新增，`crates/wp-drive-tianyi/`）
+
+> 完整协议见 [天翼云盘适配器](天翼云盘适配器.md)。Cookie `COOKIE_LOGIN_USER`（HttpOnly）+ `JSESSIONID`；`getAccessTokenBySsKey`（AppKey=600100422，md5(sorted(AppKey,Timestamp,sessionKey))）→ accessToken；业务签名 `md5(sorted(AccessToken,Timestamp,参数))`；上传 `upload.cloud.189.cn/person/*` 用 AES-128-ECB+HMAC-SHA1+RSA-PKCS1v15（`src/bigint.rs` 自实现，无新依赖）。
+
+| 能力 | 天翼云盘 | 说明 |
+|---|---|---|
+| 登录 | ✅ 内置浏览器（默认，手机短信）+ Cookie/令牌 | CDP `Network.getAllCookies` 读 HttpOnly `COOKIE_LOGIN_USER` |
+| 账号信息 / 容量 | ✅ | `getUserSizeInfo` |
+| 列目录 / stat / 建目录 / 重命名 / 删除 / 移动 / 复制 | ✅ / ✅ / ✅ / ✅(目录改名) / ✅ / ✅ / 🟡 | `open/file/listFiles`、`createFolder` 等；copy 任务可建/轮询，账号超配额子任务失败，成功路径未真机 |
+| 搜索 | ✅ | 全盘 `recursive=1` / 目录内 `recursive=0`，父链回查路径 |
+| 分类浏览 | ✅ | `-12..-16` 系统目录 + `all` |
+| 上传 | 🟡 协议已还原，受账号配额限制 | `initMultiUpload` 签名被服务端接受，返回 `InsufficientStorageSpace`（账号 used≈391GB / total≈30GB）；分片 PUT/commit/秒传未真机 |
+| 下载 / 直链 | ✅ | `getFileDownloadUrl`（md5(AccessToken&Timestamp&fileId)）；Range/分段，11.4MB 真机逐字节 |
+| 分享：创建 / 列表 / 取消 | ✅ / ✅ / ✅ | 单个分享创建；服务端异步审核（实测 `ShareAuditWaiting`/`ShareAuditNotPass`） |
+| 分享校验 / 转存 | 🟡 未验证 | `caps.share_info/share_save=true`，真机被审核拦截 |
+| 回收站：列表 / 恢复 / 彻底删除 / 清空 | ✅ / ✅ / ✅ / ✅(探针) | — |
+| 上传记录 | ✅ | 接口真实（当前为空） |
+| 缩略图 | ✅ | mp4 实测 31,463B JPEG（PDF 无缩略图→Unsupported） |
+| 云添加（离线下载/BT） | ❌ | 网页端无接口 |
+
+## 13. 腾讯微云（2026-12-31 新增，`crates/wp-drive-weiyun/`）
+
+> 完整协议见 [腾讯微云适配器](腾讯微云适配器.md)。`POST https://www.weiyun.com/webapp/json/{weiyunQdisk|weiyunQdiskClient|weiyunFileLibClient|weiyunShare|weiyunFileSearch}/<Cmd>?g_tk=<cookie wyctoken>`，body 为 `{req_header:"<json串>", req_body:"<json串>"}`；本账号微信 OpenID 登录（`wy_uf=2`，`wyctoken/wy_uf/uin/weiyun_wx_*`）。
+
+| 能力 | 腾讯微云 | 说明 |
+|---|---|---|
+| 登录 | ✅ 内置浏览器（默认，微信扫码）+ Cookie/令牌 | `wyctoken` 等 |
+| 账号信息 / 容量 | ✅ | `DiskUserInfoGet`(2201) |
+| 列目录 / stat / 建目录 / 重命名 / 删除 / 移动 / 复制 | ✅ ×6 / ❌ 复制 | 2208、2614、2605、2509、2618 等；个人盘唯一 copy 命令 255000 实测 `190045`，`copy_entries`→Unsupported |
+| 上传 | ✅ | `ftn_pre_upload`(247120) + `upload.weiyun.com/ftnup_v2/weiyun`(247121/247122)，1MiB 块、流式 SHA1（与 Go 参考逐字节对齐）；37B/0B/1.6MB/5MiB 真机 |
+| 下载 / 直链 | ✅ | `DiskFileBatchDownload`(2402) → `download_url` + `FTN5K` Cookie，Range 206 逐字节一致 |
+| 搜索 | ✅ | `FileSearchbyKeyWord`(247251) |
+| 分类浏览 | ✅ | `LibNewPageListGet`(26116)，lib 1–5 |
+| 分享：创建 / 列表 / 取消 | ✅ / ✅ / ✅ | `WeiyunShareAddV2`(12100)、`List`(12008)、`Delete`(12007)；6 位提取码+有效期 |
+| 分享校验 / 转存 | ❌ / ❌ | `share.weiyun.com` 独立协议未接入 |
+| 回收站：列表 / 恢复 / 彻底删除 / 清空 | ✅ / ✅ / ✅ / ✅ | 2702/2708/2710；恢复回根 `/`（接口不返回原目录） |
+| 缩略图 | 🟡 | URL 可取，abstract CDN 实测 404，取字节链路未成功验证 |
+| 上传记录 / 云添加 | ❌ / ❌ | 无接口/未验证 |
+
+## 14. 城通网盘（2026-12-31 新增，`crates/wp-drive-ctfile/`）
+
+> 完整协议见 [城通网盘适配器](城通网盘适配器.md)。Cookie `ctfile_session`(HttpOnly, 64hex)+`ct_uid`；`POST /home/user/auth/refresh-token {"rotate_token":false}` → Bearer(900s)；API `api.ctfile.com/home/*`。
+
+| 能力 | 城通网盘 | 说明 |
+|---|---|---|
+| 登录 | ✅ 内置浏览器（默认，邮箱/手机/扫码）+ Cookie/令牌 | CDP `getAllCookies` 读 HttpOnly `ctfile_session` |
+| 账号信息 / 容量 | ✅ | workspace `space_quota`（字节） |
+| 列目录 / stat / 建目录 / 重命名 / 删除 / 移动 / 复制 | ✅ / ✅ / ✅ / ✅ / ✅→回收站 / ✅(job) / 🟡 仅会员 | copy 免费账号 `upgrade_required` → 明确 Unsupported |
+| 搜索 | ✅ | 关键字≥2 字符；索引异步约 2–4 分钟 |
+| 上传 | ✅ | 前 1,000,000B MD5 秒传 + 分片 PUT + 503 partial 续传 + 同名复用/覆盖；0 字节服务端拒绝 |
+| 下载 / 直链 | ✅ | `create-download-auth` → `download-list` → `fetch-url-direct`（签名 URL ~6h，Range 206） |
+| 分享：创建 / 列表 / 取消 | ✅ / ❌ / ❌ | 逐条独立链接、共用提取码；网页端无 list/cancel 接口 |
+| 分享校验 / 转存 | ❌ / ❌ | 独立分享页未接入 |
+| 回收站：列表 / 恢复 / 彻底删除 / 清空 | ✅ / ✅ / ✅ / ✅(未调用) | 后台 job；清空会清全部 |
+| 缩略图 | ✅ | `imgsrc` → `thumbnails.ctfile.com` 公开 CDN |
+| 分类 / 上传记录 / 云添加 | ❌ / ❌ / ❌ | `caps=false` |
+| 其它 | — | 写操作约 1 秒 1 次（429 自动重试）；`drfs` 直链对新文件 404；`ctfile_session_pref` 非 workspace id（坑） |
+
+## 15. 小飞机网盘（2026-12-31 新增，`crates/wp-drive-feijipan/`）
+
+> 完整协议见 [小飞机网盘适配器](小飞机网盘适配器.md)。登录态在 localStorage `disk-pc-vuex.common.appToken`（**不是 Cookie**），全局 query 参数 `appToken`；API `https://api.feijipan.com/ws/`；AES 时间戳。
+
+| 能力 | 小飞机网盘 | 说明 |
+|---|---|---|
+| 登录 | ✅ 内置浏览器（默认，账号密码/App 扫码）+ 令牌/Cookie | 采集 `appToken` |
+| 账号信息 / 容量 | ✅ | `user/info/map`、`user/account/map`（`totalSize/usedSize` 单位 **KB**→字节） |
+| 列目录 / stat / 建目录 / 重命名 / 删除 / 移动 / 复制 | ✅ ×6 / ❌ 复制 | `file/list`、`folder/save`、`file/edit`、`folder/edit`、`folder/move`、`delete`；网页无复制接口 |
+| 上传 | ✅ | 整文件 MD5 → VOD Pro `1500033322.vodpro-upload.com` 4MB 分片 multipart → `/ws/vod/results` 轮询；秒传 `upToken="-1"`；COS 签名分步（init 只签 host / 分片 `content-length;host` / complete `content-md5;host`） |
+| 下载 / 直链 | ✅ | `/ws/file/redirect` 必须 `auth=AES(fileId|ms)`、**不能带 `extra=2`**、必须 `Referer`；302→CDN，Range 206，56B/4MB/148MB 逐字节 |
+| 搜索 | ✅ | `search/list`（索引异步；软校验） |
+| 分类浏览 | ✅ | `type` 过滤 + doc/app 扩展名本地筛 |
+| 分享：创建 / 列表 / 取消 | ✅ / ✅ / ✅ | `shareUrl` 在响应根、`shareId` 反查 |
+| 分享校验 / 转存 | ❌ / ❌ | `share.feijipan.com` 独立站点未逆向 |
+| 回收站：列表 / 恢复 / 彻底删除 / 清空 | ✅ / ✅ / ✅ / ✅(API 有、E2E 不调用) | 按 id 精确清理 |
+| 缩略图 | 🟡 | 仅条目带缩略图字段/媒体 `fileUrl` 时；真机列表未观测到字段 |
+| 上传记录 / 云添加 | ❌ / ❌ | 网页无接口 |
+
+## 16. PikPak（2026-12-31 新增，`crates/wp-drive-pikpak/`）
+
+> 完整协议见 [PikPak适配器](PikPak适配器.md)。凭据在 localStorage `credentials_YUMx5nI8ZU8Ap8pm`（access/refresh/sub/expires_at）+ `deviceid`；Drive API `https://api-drive.mypikpak.com/drive/v1`，User `https://user.mypikpak.com`；每个业务请求带 `x-captcha-token`（`POST /v1/shield/captcha/init`，`meta.captcha_sign="1."+迭代 md5(clientId+clientVersion+package+deviceUuid+timestamp, 10 盐)`，与浏览器缓存值比对一致）；`/v1/auth/token` refresh_token 续期。
+
+| 能力 | PikPak | 说明 |
+|---|---|---|
+| 登录 | ✅ 内置浏览器（默认，邮箱/手机/第三方/二维码）+ 令牌/JSON | 采集 `credentials_*` + `deviceid` |
+| 账号信息 / 容量 | ✅ | `/v1/user/me`、`/drive/v1/about`、`/privilege/vip` |
+| 列目录 / stat / 建目录 / 重命名 / 删除 / 移动 / 复制 | ✅ ×7 | `/drive/v1/files` 等；批量任务 |
+| 上传 | ✅ | `POST /files`（SHA1）→ 阿里云 OSS STS 签名 PUT → 自动 COMPLETE；0 字节直接 COMPLETE；单请求 PUT（无分片），>数 GB 未验证 |
+| 下载 / 直链 | ✅ | `web_content_link` 免登录直链，Range 206；下载复用 wp-net |
+| 搜索 | ✅ | 服务端 `filters.name.contains` 全盘（大小写不敏感），目录范围适配器过滤 |
+| 分类浏览 | ✅ | video/audio/image 用 `mime_type.prefix`；doc/app/other 客户端归类 |
+| 分享：创建 / 列表 / 详情 / 取消 | ✅ / ✅ / ✅ / ✅ | `share_to=publiclink`、`expiration_days`(-1 永久/n 天)；同账号转存被拒 `file_restore_own`（转存成功路径无第二账号未验证） |
+| 回收站：列表 / 恢复 / 彻底删除 / 清空 | ✅ / ✅ / ✅ / ✅(空回收站验证 200) | — |
+| 上传记录 / 云添加 | ❌ / ❌ | `caps=false` |
+| 缩略图 | ✅ | Tutorial.mkv 实测 34,283B |
+| 其它 | — | 验证码浏览器挑战（shield 返回 url）不支持→明确错误；搜索/分类 >5000 条可能漏项 |
+
+## 17. Mega（2026-12-31 新增，`crates/wp-drive-mega/`）
+
+> 完整协议见 [Mega适配器](Mega适配器.md)。登录态 = localStorage `sid` + `k`（master key）；v2 登录 `us0 → us → {k,csid,privk,u}`，PBKDF2-SHA512(100k) + AES-ECB + RSA 解出 csid→sid（与 localStorage 逐字节一致）；文件内容 AES-CTR、属性 AES-CBC（XOR 半密钥）、完整性 CBC-MAC/condenseMacs，全客户端侧端到端加密。
+
+| 能力 | Mega | 说明 |
+|---|---|---|
+| 登录 | ✅ 内置浏览器（默认）+ 会话 JSON/`sid=…; k=[…]` | 真实登录走浏览器；邮箱:口令 v1/v2 整链路仅单测（真实无口令），MFA/tsid 不支持 |
+| 账号信息 / 容量 | ✅ | `ug`、`uq`（50GiB/86MiB 实测） |
+| 列目录 / stat / 建目录 / 重命名 / 删除 / 移动 / 复制 | ✅ ×7 | `a:"f"` 全树 + 属性解密；`a:"m"`→回收站、`a:"d"` 彻底删；`a:"p",sm:1,v:3` 服务端复制（文件/目录实测） |
+| 上传 | ✅ | `a:"u"`→POST 密文→36B handle→`a:"p"`；流式 CTR + 1MB CBC-MAC；0B/64KB/1.05MB 真机；单请求，>16MB 网页端可能走 WS 未实现 |
+| 下载 | ✅ | `a:"g"`→URL + Range 206；流式 AES-CTR 解密 + 16B 对齐断点续传；真实 PDF 魔数校验 |
+| 直链 | ❌ | 下载 URL 是密文，`direct_link` 返回 Unsupported，传输回退 download |
+| 搜索 | ✅ | Mega 无服务端搜索→本地全树匹配 |
+| 分类 / 缩略图 / 上传记录 / 云添加 | ❌ ×4 | 如实 `caps=false` |
+| 分享 / 转存 | ❌ / ❌ | 需 s2 + 分享密钥链，未接入 |
+| 回收站：列表 / 恢复 / 彻底删除 / 清空 | ✅ / ✅ / ✅ / ✅ | 恢复统一回到根 `/<名>`（非原目录） |
+| 其它 | — | 调 Mega `/cs` 不要带浏览器 UA（否则按树缓存返回旧全树）；写后 settle+refresh；删除语义 `m`→回收站 / `d`→永久删 |
+
+## 18. 谷歌云盘（2026-12-31 新增，`crates/wp-drive-gdrive/`）
+
+> 完整协议见 [谷歌云盘适配器](谷歌云盘适配器.md)。Cookie 模式：`Cookie` + `Authorization: SAPISIDHASH ts_sha1("<ts> <SAPISID> https://drive.google.com")` + Origin/Referer + X-Goog-Authuser + X-Same-Domain，后端 `https://clients6.google.com/drive/v3`，**必须带 `key=<Drive 网页公开 API key>`**（内置 4 个自动轮换，`GDRIVE_API_KEY` 可覆盖）；Bearer 模式（`ya29.`）为备选未真机。登录就绪判定=页面回到 `drive.google.com` 且具备 SAPISID 系+SID 系。
+
+| 能力 | 谷歌云盘 | 说明 |
+|---|---|---|
+| 登录 | ✅ 内置浏览器（默认，Google 账号含 selfie 验证）+ Cookie/令牌 | 采集 `*.google.com` 全部 Cookie（含 HttpOnly） |
+| 账号信息 / 容量 | ✅ | `about`（真实 limit/usage） |
+| 列目录 / stat / 建目录 / 重命名 / 删除 / 移动 / 复制 | ✅ ×7 | copy 含目录递归；delete→回收站 |
+| 上传 | ✅ | resumable `clients6 .../upload/drive/v3`，默认 8MiB/256KiB 对齐；0 字节 `bytes */0`；429/5xx/网络重试 2 次；取消 DELETE session |
+| 下载 / 直链 | ✅ | Cookie 模式直链 `drive.usercontent.google.com/download?id=..&export=download&confirm=t&authuser=0`（Range 206；`clients6 alt=media` 被拒、`drive.google.com/uc?export=download` 跨域重定向丢 Cookie）；Google 原生文档走 `docs.google.com/.../export?format=docx|xlsx|pptx|png`（实测 200） |
+| 搜索 | ✅ | 全盘 + 目录内 |
+| 分类浏览 | ✅ | video/audio/image/doc/app/other/all |
+| 分享：创建 / 列表 / 取消 / 解析 / 转存 | ✅ / ✅ / ✅ / ✅ / ✅ | permissions `{role:reader,type:anyone}`（无提取码/过期）；转存=copy（目录递归）；列表=本地台账+远端 permissions 校验 |
+| 回收站：列表 / 恢复 / 彻底删除 / 清空 | ✅ / ✅ / ✅ / ✅(未真机) | trashed 列表；ghost 404 已处理 |
+| 缩略图 | ✅ | 实测 84/1005B |
+| 上传记录 / 云添加 | ❌ / ❌ | `caps=false` |
+| 其它 | — | API key 若轮换需 `GDRIVE_API_KEY`；Cookie 过期需重新登录；同名上传不覆盖（Drive 原生）；共享云端硬盘/多账号 authuser 未适配 |
