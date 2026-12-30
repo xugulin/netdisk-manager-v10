@@ -276,7 +276,7 @@ write_probe → 不支持项 → logout）。其中「搜『教程』」真实�
 `logout` 后 `account` 失败）。之后根目录/回收站均无 `onedrive_cli_smoke_*` 残留。
 
 **其它检查**：`cargo test -p wp-core` → 25 passed；`cargo test -p wp-drive-onedrive --lib` →
-**74 passed**；`cargo build -p wp-cli` EXIT 0；`cargo check -p wp-gui` 见交付报告（按 lead 安排
+**74 passed**；`cargo build -p wp-cli` EXIT 0；`cargo check -p wp-gui` **EXIT 0**（3m06s，无新增告警；按 lead 安排
 不跑 `cargo test -p wp-gui` 全量，合并后在干净 target 统一跑）。
 
 
