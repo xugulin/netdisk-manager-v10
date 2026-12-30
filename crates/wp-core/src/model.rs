@@ -21,6 +21,8 @@ pub enum DriveKind {
     Unicom,
     /// 中国移动云盘（yun.139.com，原和彩云，网页登录态）
     Yidong,
+    /// 谷歌云盘（drive.google.com，Google Drive，网页登录态 / OAuth 令牌）
+    Gdrive,
     /// 本机文件系统（用于「本机」浏览 / 跨盘对照 / 无账号演练）
     Local,
     /// 假网盘：内存样例数据，演示与测试用
@@ -28,13 +30,14 @@ pub enum DriveKind {
 }
 
 impl DriveKind {
-    pub const ALL: [DriveKind; 8] = [
+    pub const ALL: [DriveKind; 9] = [
         DriveKind::Baidu,
         DriveKind::Quark,
         DriveKind::Guangya,
         DriveKind::Xunlei,
         DriveKind::Unicom,
         DriveKind::Yidong,
+        DriveKind::Gdrive,
         DriveKind::Local,
         DriveKind::Fake,
     ];
@@ -48,6 +51,7 @@ impl DriveKind {
             DriveKind::Xunlei => "xunlei",
             DriveKind::Unicom => "unicom",
             DriveKind::Yidong => "yidong",
+            DriveKind::Gdrive => "gdrive",
             DriveKind::Local => "local",
             DriveKind::Fake => "fake",
         }
@@ -61,6 +65,7 @@ impl DriveKind {
             DriveKind::Xunlei => "迅雷云盘",
             DriveKind::Unicom => "联通云盘",
             DriveKind::Yidong => "移动云盘",
+            DriveKind::Gdrive => "谷歌云盘",
             DriveKind::Local => "本机",
             DriveKind::Fake => "演示网盘",
         }
@@ -75,6 +80,7 @@ impl DriveKind {
             DriveKind::Xunlei => "X",
             DriveKind::Unicom => "U",
             DriveKind::Yidong => "M",
+            DriveKind::Gdrive => "R",
             DriveKind::Local => "L",
             DriveKind::Fake => "D",
         }
@@ -89,6 +95,7 @@ impl DriveKind {
             DriveKind::Xunlei => [0, 130, 255],
             DriveKind::Unicom => [255, 102, 0],
             DriveKind::Yidong => [0, 137, 255],
+            DriveKind::Gdrive => [66, 133, 244],
             DriveKind::Local => [110, 120, 135],
             DriveKind::Fake => [180, 140, 60],
         }

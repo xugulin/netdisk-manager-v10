@@ -113,6 +113,9 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Unicom => "https://pan.wo.cn/login",
         // 移动云盘：打开 web 首页；未登录时页面自动展示短信登录框。
         DriveKind::Yidong => "https://yun.139.com/w/#/",
+        // 谷歌云盘：打开 drive.google.com；未登录时 Google 会自动跳到 accounts.google.com 登录页，
+        // 登录完成后跳回 drive.google.com（适配器以“回到 drive 域”作为登录完成信号）。
+        DriveKind::Gdrive => "https://drive.google.com/",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -143,6 +146,8 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         DriveKind::Unicom => &["WoCloud-Web-Token"],
         // 移动云盘主凭证：cookie `authorization`（Basic base64("pc:手机号:auth_token")，非 HttpOnly）
         DriveKind::Yidong => &["authorization"],
+        // 谷歌云盘：SAPISID 系（算 SAPISIDHASH）+ SID 系（会话）；登录完成以页面回到 drive.google.com 为准
+        DriveKind::Gdrive => &["SAPISID", "SID"],
         _ => &[],
     }
 }
@@ -156,6 +161,7 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
         DriveKind::Xunlei => d == "xunlei.com" || d.ends_with(".xunlei.com"),
         DriveKind::Unicom => d == "wo.cn" || d.ends_with(".wo.cn"),
         DriveKind::Yidong => d == "139.com" || d.ends_with(".139.com"),
+        DriveKind::Gdrive => d == "google.com" || d.ends_with(".google.com"),
         _ => false,
     }
 }
@@ -322,6 +328,8 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         DriveKind::Unicom => "pan.wo.cn",
         // 移动云盘：登录态 Cookie 在 yun.139.com 域下
         DriveKind::Yidong => "yun.139.com",
+        // 谷歌云盘：登录态 Cookie 在 .google.com 域下（子域 accounts/drive/clients6 共享）
+        DriveKind::Gdrive => ".google.com",
         _ => ".localhost",
     };
     for (i, key) in required_cookie_keys(kind).iter().enumerate() {
@@ -1823,6 +1831,12 @@ struct CdpCookie {
     value: String,
     #[serde(default)]
     domain: String,
+    #[serde(default = "default_cookie_path")]
+    path: String,
+}
+
+fn default_cookie_path() -> String {
+    "/".to_string()
 }
 
 /// 从 `result.cookies` 解析 Cookie 列表。
@@ -2123,6 +2137,72 @@ fn poll_yidong_credentials(ws_url: &str) -> std::result::Result<Option<String>, 
     Ok(Some(value.to_string()))
 }
 
+/// 谷歌云盘：读取 `google.com` 域下**全部** Cookie（含 HttpOnly 的 HSID/SSID 等，故用 CDP
+/// `Network.getAllCookies` 而非 `document.cookie`），返回 JSON 串
+/// `{"cookies":[{name,value,domain,path}],"href":"...","source":"browser"}`，交给适配器
+/// `login_cookie` 解析。
+///
+/// 就绪判定：页面已回到 `drive.google.com`（Google 登录完成后会跳回网盘），且 Cookie
+/// 同时具备 `SAPISID` 系（算 SAPISIDHASH）与 `SID` 系（会话）。注意登录中途
+/// `accounts.google.com` 也会种 SID/APISID/SAPISID，所以必须以**页面 URL 回到 drive 域**为准，
+/// 不能只凭 Cookie 齐全就提前抓走半成品登录态。验收模式注入的 `wp_acceptance_*` 值可放行。
+fn poll_gdrive_credentials(ws_url: &str) -> std::result::Result<Option<String>, String> {
+    let mut s = ws_connect(ws_url)?;
+    let expr = r#"(function(){try{return JSON.stringify({href: location.href, title: document.title});}catch(e){return '';}})()"#;
+    let result = cdp_call(
+        &mut s,
+        1,
+        "Runtime.evaluate",
+        json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
+    )?;
+    let page_json = result
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let href = serde_json::from_str::<Value>(page_json)
+        .ok()
+        .and_then(|v| {
+            v.get("href")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_default();
+    drop(s);
+    let cookies = fetch_cookies(ws_url)?;
+    let mine: Vec<&CdpCookie> = cookies
+        .iter()
+        .filter(|c| {
+            cookie_domain_matches(DriveKind::Gdrive, &c.domain)
+                && !c.name.is_empty()
+                && !c.value.is_empty()
+        })
+        .collect();
+    let has = |names: &[&str]| mine.iter().any(|c| names.contains(&c.name.as_str()));
+    let has_papisid = has(&["SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"]);
+    let has_sid = has(&["SID", "__Secure-1PSID", "__Secure-3PSID"]);
+    let test_injected = mine.iter().any(|c| c.value.starts_with("wp_acceptance"));
+    let on_drive = href.starts_with("https://drive.google.com/")
+        || href.starts_with("https://drive.google.com/drive");
+    if !(has_papisid && has_sid && (on_drive || test_injected)) {
+        return Ok(None);
+    }
+    let arr: Vec<Value> = mine
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name,
+                "value": c.value,
+                "domain": c.domain,
+                "path": c.path
+            })
+        })
+        .collect();
+    Ok(Some(
+        json!({"cookies": arr, "href": href, "source": "browser"}).to_string(),
+    ))
+}
+
 /// 百度补偿导航策略：**只在登录已发生（有 BDUSS）但还缺 pan 域 STOKEN 时**导航，
 /// 且总次数有上限。登录前绝不能导航——会把用户正在填的短信/密码表单刷掉。
 fn should_nudge_pan(cookies: &[CdpCookie], nudges_done: u32) -> bool {
@@ -2295,6 +2375,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请使用手机短信登录移动云盘（yun.139.com），成功后自动导入并回到本程序"
         )));
+    } else if matches!(kind, DriveKind::Gdrive) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请使用 Google 账号登录谷歌云盘（drive.google.com），成功后自动导入并回到本程序"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -2373,6 +2457,8 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                     poll_unicom_credentials(&ws)
                 } else if matches!(kind, DriveKind::Yidong) {
                     poll_yidong_credentials(&ws)
+                } else if matches!(kind, DriveKind::Gdrive) {
+                    poll_gdrive_credentials(&ws)
                 } else {
                     poll_cookies(&ws, kind)
                 };
@@ -2536,6 +2622,25 @@ mod tests {
             assert!(!cookie_domain_matches(DriveKind::Yidong, d), "不应匹配 {d}");
         }
         assert_eq!(required_cookie_keys(DriveKind::Yidong), &["authorization"]);
+    }
+
+    #[test]
+    fn gdrive_login_url_domain_and_cookie_keys() {
+        assert_eq!(login_url(DriveKind::Gdrive), "https://drive.google.com/");
+        for d in [
+            "google.com",
+            ".google.com",
+            "drive.google.com",
+            ".drive.google.com",
+            "clients6.google.com",
+            "accounts.google.com",
+        ] {
+            assert!(cookie_domain_matches(DriveKind::Gdrive, d), "应匹配 {d}");
+        }
+        for d in ["notgoogle.com", "google.com.evil.com", "googleusercontent.com", "baidu.com", "139.com"] {
+            assert!(!cookie_domain_matches(DriveKind::Gdrive, d), "不应匹配 {d}");
+        }
+        assert_eq!(required_cookie_keys(DriveKind::Gdrive), &["SAPISID", "SID"]);
     }
 
     #[test]

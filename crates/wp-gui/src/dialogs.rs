@@ -56,6 +56,7 @@ fn drive_kind_desc(kind: DriveKind) -> &'static str {
         DriveKind::Xunlei => "手机验证码 / 账号密码 / 微信 / QQ / 迅雷App扫码（内置浏览器）+ 令牌；可多实例",
         DriveKind::Unicom => "手机短信登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Yidong => "手机短信登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
+        DriveKind::Gdrive => "Google 账号登录（内置浏览器，自动导入 Cookie / 令牌）+ Cookie / 令牌；可多实例",
         DriveKind::Local => "浏览与传输本机文件；单实例（已有则直接切换）",
         DriveKind::Fake => "内存演示数据、无需登录；用于界面与传输演练",
     }
@@ -1097,6 +1098,12 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                          Basic 开头的 authorization，或浏览器登录回传 JSON。\n\
                          可用内置浏览器完成手机短信登录后自动导入，无需手工复制。"
                     }
+                    DriveKind::Gdrive => {
+                        "谷歌云盘令牌登录：可粘贴 OAuth access token（ya29. 开头），\
+                         也可粘贴整段 Cookie（含 SID、HSID、SSID、APISID、SAPISID 等）\
+                         或浏览器登录回传 JSON。\n\
+                         推荐用内置浏览器完成 Google 账号登录后自动导入（Cookie 可长期复用）。"
+                    }
                     _ => {
                         "光鸭令牌登录：可粘贴 access token，也可粘贴登录接口返回的 JSON（含 access_token/refresh_token）。"
                     }
@@ -1363,6 +1370,8 @@ fn cookie_required(kind: DriveKind) -> (&'static [&'static str], &'static [&'sta
         DriveKind::Unicom => (&["WoCloud-Web-Token"], &[]),
         // 移动云盘：authorization（Basic base64("pc:手机号:auth_token")）是唯一必需凭证
         DriveKind::Yidong => (&["authorization"], &[]),
+        // 谷歌云盘：SAPISID（算 SAPISIDHASH）+ SID（会话）；__Secure-1P/3P 系亦可
+        DriveKind::Gdrive => (&["SAPISID", "SID"], &[]),
         _ => (&[], &[]),
     }
 }
@@ -1381,6 +1390,9 @@ fn cookie_howto(kind: DriveKind) -> &'static str {
         DriveKind::Yidong => {
             "获取：浏览器登录 yun.139.com → F12 → Application → Cookies → 复制 authorization（值为 Basic 开头）与 ud_id（以及 skey 更稳）；也可在「令牌」页粘贴整段 Cookie 或 authorization。"
         }
+        DriveKind::Gdrive => {
+            "获取：内置浏览器登录 drive.google.com 后会自动采集；手工导入时在已登录的浏览器 F12 → Application → Cookies → google.com 域复制 SID、HSID、SSID、APISID、SAPISID（以及 __Secure-1PSID / __Secure-3PSID 等）；也可在「令牌」页粘贴 OAuth access token（ya29. 开头）。"
+        }
         _ => "该网盘暂不支持 Cookie 登录。",
     }
 }
@@ -1393,6 +1405,7 @@ fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Xunlei => "https://pan.xunlei.com/",
         DriveKind::Unicom => "https://pan.wo.cn/login",
         DriveKind::Yidong => "https://yun.139.com/w/#/",
+        DriveKind::Gdrive => "https://drive.google.com/",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -1403,6 +1416,7 @@ fn cookie_placeholder(kind: DriveKind) -> &'static str {
         DriveKind::Quark => "__pus=...; __kps=...; __uid=...; __puus=...",
         DriveKind::Unicom => "WoCloud-Web-Token=...; （可整行粘贴 Cookie: ...；或改用「令牌」页粘贴 UUID/wocloudinfo）",
         DriveKind::Yidong => "authorization=Basic ...; ud_id=...; skey=...; （可整行粘贴 Cookie: ...）",
+        DriveKind::Gdrive => "SID=...; HSID=...; SSID=...; APISID=...; SAPISID=...; （可整行粘贴 Cookie: ...；或改用「令牌」页粘贴 ya29. 开头的 access token）",
         _ => "Cookie",
     }
 }
@@ -1497,6 +1511,17 @@ mod login_tests {
         assert!(c.missing.is_empty());
         let c = cookie_check(DriveKind::Yidong, "ud_id=1194164538367249679; skey=abc");
         assert_eq!(c.missing, vec!["authorization"]);
+        // 谷歌云盘：SAPISID + SID 为必填
+        let c = cookie_check(
+            DriveKind::Gdrive,
+            "SID=fake-sid; HSID=fake-hsid; SSID=fake-ssid; APISID=fake-apisid; SAPISID=fake-sapisid",
+        );
+        assert!(c.missing.is_empty());
+        assert_eq!(c.count, 5);
+        let c = cookie_check(DriveKind::Gdrive, "SID=fake-sid; HSID=fake-hsid");
+        assert_eq!(c.missing, vec!["SAPISID"]);
+        let c = cookie_check(DriveKind::Gdrive, "SAPISID=fake-sapisid");
+        assert_eq!(c.missing, vec!["SID"]);
     }
 
     #[test]
@@ -2304,6 +2329,13 @@ fn browser_tab_hint(kind: DriveKind) -> &'static str {
              （authorization / auth_token / skey / ud_id）并导入，无需手工复制。\n\
              也可在「Cookie」页粘贴整段 Cookie，或在「令牌」页粘贴 authorization / 回传 JSON。"
         }
+        DriveKind::Gdrive => {
+            "谷歌云盘需要 Google 账号登录：内置窗口会打开 drive.google.com，\n\
+             在窗口里完成 Google 账号登录（密码 / 通行密钥 / 手机验证等由真实网页处理）后，\n\
+             自动读取 google.com 域下的登录 Cookie（SID / HSID / SSID / APISID / SAPISID 等）并导入，\n\
+             无需手工复制；若页面已导出 access token 也会一并采集。\n\
+             也可在「Cookie」页粘贴整段 Cookie，或在「令牌」页粘贴 ya29. 开头的 access token。"
+        }
         _ => {
             "百度/夸克「短信登录」在网页风控组件里，纯接口走不通。\n\
              程序自带一个**只用于登录的 Chromium 内核**（不打开你系统里的浏览器），\n\
@@ -2332,6 +2364,10 @@ fn browser_footer_hint(kind: DriveKind) -> &'static str {
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
         }
         DriveKind::Yidong => {
+            "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
+             如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
+        }
+        DriveKind::Gdrive => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
         }
