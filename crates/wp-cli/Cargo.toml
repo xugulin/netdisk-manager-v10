@@ -18,6 +18,7 @@ wp-drive-guangya.workspace = true
 wp-drive-xunlei.workspace = true
 wp-drive-unicom.workspace = true
 wp-drive-yidong.workspace = true
+wp-drive-alipan.workspace = true
 wp-stream.workspace = true
 wp-transfer.workspace = true
 reqwest.workspace = true
