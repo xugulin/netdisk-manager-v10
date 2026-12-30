@@ -5371,6 +5371,7 @@ dependencies = [
  "tokio",
  "wp-core",
  "wp-drive",
+ "wp-drive-alipan",
  "wp-drive-baidu",
  "wp-drive-ctfile",
  "wp-drive-feijipan",
@@ -5426,6 +5427,28 @@ dependencies = [
  "tokio",
  "url",
  "wp-core",
+ "wp-net",
+]
+
+[[package]]
+name = "wp-drive-alipan"
+version = "1.0.9"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "md-5",
+ "percent-encoding",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tokio",
+ "url",
+ "wp-core",
+ "wp-drive",
  "wp-net",
 ]
 
@@ -5730,6 +5753,7 @@ dependencies = [
  "wp-core",
  "wp-danmaku",
  "wp-drive",
+ "wp-drive-alipan",
  "wp-drive-baidu",
  "wp-drive-ctfile",
  "wp-drive-feijipan",

@@ -63,6 +63,7 @@ fn drive_kind_desc(kind: DriveKind) -> &'static str {
         DriveKind::Weiyun => "微信 / QQ 扫码登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Ctfile => "邮箱/手机号/扫码登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Mega => "网页登录（内置浏览器，自动导入 sid + 主密钥）+ 会话 JSON / 邮箱:密码；可多实例",
+        DriveKind::Alipan => "扫码 / 手机号登录（内置浏览器，自动采集 localStorage.token）+ 令牌；可多实例",
         DriveKind::Local => "浏览与传输本机文件；单实例（已有则直接切换）",
         DriveKind::Fake => "内存演示数据、无需登录；用于界面与传输演练",
     }
@@ -1143,6 +1144,12 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                          或 `sid=...; k=[...]; handle=...`；也支持 `邮箱:密码`（旧/新账户 v1/v2 口令登录，\
                          开启两步验证的账号请用内置浏览器）。可用内置浏览器登录后自动导入，无需手工复制。"
                     }
+        DriveKind::Alipan => {
+            "阿里云盘令牌登录：粘贴 localStorage.token 的整段 JSON（含 access_token / refresh_token / \
+             token_type），或 `access_token=...; refresh_token=...`、或 `Bearer ...` 头。\n\
+             注意：Cookie 不能直接调用云盘接口，必须用 access_token；\
+             可用内置浏览器扫码/手机号登录后自动采集，无需手工复制。"
+        }
                     _ => {
                         "光鸭令牌登录：可粘贴 access token，也可粘贴登录接口返回的 JSON（含 access_token/refresh_token）。"
                     }
@@ -1424,6 +1431,9 @@ fn cookie_required(kind: DriveKind) -> (&'static [&'static str], &'static [&'sta
         DriveKind::Ctfile => (&["ctfile_session"], &[]),
         // Mega 没有鉴权 Cookie：会话凭证是 localStorage 里的 sid + 主密钥 k
         DriveKind::Mega => (&["sid", "k"], &[]),
+        // 阿里云盘：Cookie 不能调 API；登录态是 localStorage.token（access_token）。
+        // 「Cookie」页实际用于粘贴 localStorage.token / access_token，故不强制键名（解析交给适配器）。
+        DriveKind::Alipan => (&[], &[]),
         _ => (&[], &[]),
     }
 }
@@ -1463,6 +1473,9 @@ fn cookie_howto(kind: DriveKind) -> &'static str {
         DriveKind::Mega => {
             "获取：用「内置浏览器」登录 mega.nz 会自动导入；手工导入请粘贴会话 JSON（sid + k，见「令牌」页说明）。Mega 的登录态在 localStorage，不在 Cookie 里。"
         }
+        DriveKind::Alipan => {
+            "获取：浏览器登录 www.alipan.com → F12 → Application → Local Storage → www.alipan.com → 复制 token 的值（整段 JSON，含 access_token / refresh_token）；也可在「令牌」页粘贴同样的 JSON 或 Bearer 头。注意 Cookie 不够，必须 access_token。"
+        }
         _ => "该网盘暂不支持 Cookie 登录。",
     }
 }
@@ -1482,6 +1495,7 @@ fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Weiyun => "https://www.weiyun.com/",
         DriveKind::Ctfile => "https://www.ctfile.com/login",
         DriveKind::Mega => "https://mega.nz/login",
+        DriveKind::Alipan => "https://www.alipan.com/sign/in",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -1499,6 +1513,7 @@ fn cookie_placeholder(kind: DriveKind) -> &'static str {
         DriveKind::Weiyun => "wyctoken=...; wy_uf=2; weiyun_wx_openid=...; uid_key=...; （可整行粘贴 Cookie: ...）",
         DriveKind::Ctfile => "ctfile_session=...; ct_uid=...; ctfile_session_pref=...; （可整行粘贴 Cookie: ...）",
         DriveKind::Mega => "sid=...; k=[...]; handle=...; （推荐直接粘贴浏览器回传的会话 JSON：{\"sid\":\"...\",\"k\":[...]}）",
+        DriveKind::Alipan => "{\"access_token\":\"...\",\"refresh_token\":\"...\",\"token_type\":\"Bearer\"}（localStorage.token 整段 JSON；或 Bearer 头）",
         _ => "Cookie",
     }
 }
@@ -1679,6 +1694,11 @@ mod login_tests {
         assert_eq!(c.missing, vec!["k"]);
         let c = cookie_check(DriveKind::Mega, "k=[1,2,3,4]");
         assert_eq!(c.missing, vec!["sid"]);
+        // 阿里云盘：不强制 Cookie 键（登录态是 localStorage.token，由适配器解析校验）
+        let c = cookie_check(DriveKind::Alipan, "{\"access_token\":\"fake\",\"refresh_token\":\"fake\"}");
+        assert!(c.missing.is_empty());
+        let c = cookie_check(DriveKind::Alipan, "SESSIONID=abc");
+        assert!(c.missing.is_empty());
     }
 
     #[test]
@@ -2517,6 +2537,12 @@ fn browser_tab_hint(kind: DriveKind) -> &'static str {
              的会话 sid 与账户主密钥 k 并导入，无需手工复制。\n\
              也可在「令牌」页粘贴会话 JSON（sid + k），或 `邮箱:密码` 走内置口令登录（不支持两步验证账号）。"
         }
+        DriveKind::Alipan => {
+            "阿里云盘网页端支持扫码 / 手机号登录：内置窗口会打开 www.alipan.com 登录页，\
+             在窗口里扫码或用手机号登录后，自动读取 localStorage.token（access_token / refresh_token）\
+             并导入，无需手工复制。\n\
+             也可在「令牌」页粘贴 localStorage.token 的 JSON、或 Bearer 头（Cookie 不足，需 access_token）。"
+        }
         _ => {
             "百度/夸克「短信登录」在网页风控组件里，纯接口走不通。\n\
              程序自带一个**只用于登录的 Chromium 内核**（不打开你系统里的浏览器），\n\
@@ -2575,6 +2601,10 @@ fn browser_footer_hint(kind: DriveKind) -> &'static str {
         DriveKind::Mega => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「令牌」页粘贴会话 JSON（sid + k）。"
+        }
+        DriveKind::Alipan => {
+            "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
+             如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可在「令牌」页粘贴 localStorage.token 的 JSON 或 Bearer 头。"
         }
         _ => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\

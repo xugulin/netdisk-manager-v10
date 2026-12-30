@@ -1391,6 +1391,7 @@ impl App {
             DriveKind::Weiyun => wp_drive_weiyun::create(init),
             DriveKind::Ctfile => wp_drive_ctfile::create(init),
             DriveKind::Mega => wp_drive_mega::create(init),
+            DriveKind::Alipan => wp_drive_alipan::create(init),
             DriveKind::Local => wp_drive::local::create(init),
             DriveKind::Fake => wp_drive::fake::create(init),
         };
@@ -2742,7 +2743,7 @@ impl App {
                         // 联通 / 移动云盘 / Mega 没有扫码接口：缺内核时不能切到扫码，改切 Cookie 手动入口。
                         let is_unicom = self
                             .slot_by_id(&drive)
-                            .map(|s| matches!(s.cfg.kind, DriveKind::Unicom | DriveKind::Yidong | DriveKind::PikPak | DriveKind::Gdrive | DriveKind::Pan123 | DriveKind::Weiyun | DriveKind::Ctfile | DriveKind::Mega))
+                            .map(|s| matches!(s.cfg.kind, DriveKind::Unicom | DriveKind::Yidong | DriveKind::PikPak | DriveKind::Gdrive | DriveKind::Pan123 | DriveKind::Weiyun | DriveKind::Ctfile | DriveKind::Mega | DriveKind::Alipan))
                             .unwrap_or(false);
                         if let Some(Dialog::Login(login)) = self.dialog.as_mut() {
                             if login.drive == drive {
@@ -3949,7 +3950,7 @@ impl App {
             let is_xunlei = slot.cfg.kind == DriveKind::Xunlei;
             let is_unicom = matches!(
                 slot.cfg.kind,
-                DriveKind::Unicom | DriveKind::Yidong | DriveKind::PikPak | DriveKind::Gdrive | DriveKind::Pan123 | DriveKind::Weiyun | DriveKind::Ctfile | DriveKind::Mega
+                DriveKind::Unicom | DriveKind::Yidong | DriveKind::PikPak | DriveKind::Gdrive | DriveKind::Pan123 | DriveKind::Weiyun | DriveKind::Ctfile | DriveKind::Mega | DriveKind::Alipan
             );
             // 旧版迅雷登录方式（Qr/Password/Sms）统一映射到新版「迅雷」分类。
             let preferred = match preferred_raw {

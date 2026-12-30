@@ -130,6 +130,8 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Ctfile => "https://www.ctfile.com/login",
         // Mega：直接打开登录页；登录成功后读 localStorage 的 sid + k。
         DriveKind::Mega => "https://mega.nz/login",
+        // 阿里云盘：直接打开登录页（扫码/手机号）；登录后前端把 access_token 写入 localStorage.token。
+        DriveKind::Alipan => "https://www.alipan.com/sign/in",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -175,6 +177,10 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         DriveKind::Ctfile => &["ctfile_session"],
         // Mega：主凭证在 localStorage（sid + 主密钥 k）；缺 k 无法解密文件树
         DriveKind::Mega => &["sid", "k"],
+        // 阿里云盘：真实凭证是 localStorage.token（access_token），Cookie 不能调 API。
+        // 这里仅以登录后下发的 `ADRIVE_UID` 作为「已登录」的 Cookie 标记；就绪判定由
+        // poll_alipan_credentials 读 localStorage.token 完成。
+        DriveKind::Alipan => &["ADRIVE_UID"],
         _ => &[],
     }
 }
@@ -213,6 +219,12 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
                 || d.ends_with(".mega.co.nz")
                 || d == "mega.io"
                 || d.ends_with(".mega.io")
+        }
+        DriveKind::Alipan => {
+            d == "alipan.com"
+                || d.ends_with(".alipan.com")
+                || d == "aliyundrive.com"
+                || d.ends_with(".aliyundrive.com")
         }
         _ => false,
     }
@@ -392,8 +404,32 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         DriveKind::Ctfile => ".ctfile.com",
         // Mega：验收注入到 mega.nz（真实登录态在 localStorage，见 poll_mega_credentials 的 cookie 兜底）
         DriveKind::Mega => "mega.nz",
+        // 阿里云盘：Cookie 在 www.alipan.com 域下；真正的凭证 localStorage.token 另行注入
+        DriveKind::Alipan => "www.alipan.com",
         _ => ".localhost",
     };
+    if kind == DriveKind::Alipan {
+        // 阿里云盘验收：把假 token 写进 localStorage.token（适配器解析 access_token）
+        let fake = serde_json::json!({
+            "access_token": "wp_acceptance_fake_access_token_1234567890",
+            "refresh_token": "wp_acceptance_fake_refresh_token_0987654321",
+            "token_type": "Bearer",
+            "user_id": "wp_acceptance_user",
+            "default_drive_id": "wp_acceptance_drive",
+            "nick_name": "验收用户",
+            "user_name": "138***1234",
+        });
+        let js_val = serde_json::to_string(&fake.to_string()).unwrap_or_else(|_| "\"\"".into());
+        let _ = cdp_call(
+            &mut ws,
+            40,
+            "Runtime.evaluate",
+            serde_json::json!({
+                "expression": format!("try{{localStorage.setItem('token', {js_val});}}catch(e){{}}"),
+                "returnByValue": true,
+            }),
+        );
+    }
     for (i, key) in required_cookie_keys(kind).iter().enumerate() {
         // 联通的就绪判定要求 WoCloud-Web-Token 是 UUID；验收注入用固定 UUID 才能走通链路
         let value = if kind == DriveKind::Unicom {
@@ -412,6 +448,8 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
             } else {
                 "fake-sid-0123456789abcdefghijklmnopqrstuvwxyz".to_string()
             }
+        } else if kind == DriveKind::Alipan {
+            "eyJ1aWQiOiJ3cF9hY2NlcHRhbmNlIn0=".to_string()
         } else {
             format!("wp_acceptance_{key}")
         };
@@ -2172,6 +2210,67 @@ fn poll_unicom_credentials(ws_url: &str) -> std::result::Result<Option<String>, 
     Ok(Some(value.to_string()))
 }
 
+/// 阿里云盘网页登录态采集：业务接口用 `Authorization: Bearer <access_token>`（**不是 Cookie**）。
+///
+/// 登录成功后网页把 token 写入 `localStorage.token`（JSON：`access_token` / `refresh_token` /
+/// `token_type` / `user_id` / `default_drive_id` / `nick_name` / `user_name` / `device_id`）。
+/// 这里同时读取 localStorage 与 `document.cookie`（`cna` → `x-device-id`、`ADRIVE_UID`），
+/// 返回浏览器回传 JSON，交给适配器 `login_cookie` 解析。
+///
+/// 就绪判定：`localStorage.token` 存在且含非空 `access_token`；未就绪返回空串，Rust 侧继续轮询。
+fn poll_alipan_credentials(ws_url: &str) -> std::result::Result<Option<String>, String> {
+    let mut s = ws_connect(ws_url)?;
+    let expr = r#"(function(){try{
+      var raw = '';
+      try { raw = localStorage.getItem('token') || localStorage.token || ''; } catch(e) { raw = ''; }
+      if (!raw) { return ''; }
+      var t = null;
+      try { t = JSON.parse(raw); } catch(e) { return ''; }
+      if (!t || !t.access_token) { return ''; }
+      var cookies = '';
+      try { cookies = document.cookie || ''; } catch(e) { cookies = ''; }
+      function getCookie(name){
+        var m = cookies.match(new RegExp('(?:^|;\s*)' + name + '=([^;]*)'));
+        return m ? m[1] : '';
+      }
+      function dec(v){ try { return decodeURIComponent(v); } catch(e) { return v; } }
+      var out = {
+        access_token: t.access_token,
+        refresh_token: t.refresh_token || '',
+        token_type: t.token_type || 'Bearer',
+        device_id: t.device_id || dec(getCookie('cna')) || '',
+        user_id: t.user_id || '',
+        drive_id: t.default_drive_id || '',
+        backup_drive_id: t.default_sbox_drive_id || '',
+        nick_name: t.nick_name || '',
+        user_name: t.user_name || '',
+        cookies: cookies
+      };
+      return JSON.stringify(out);
+    }catch(e){return '';}})()"#;
+    let result = cdp_call(
+        &mut s,
+        1,
+        "Runtime.evaluate",
+        json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
+    )?;
+    let value = result
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(value) else {
+        return Ok(None);
+    };
+    if !v.is_object() {
+        return Ok(None);
+    }
+    Ok(Some(value.to_string()))
+}
+
 /// 移动云盘网页登录态采集：cookie `authorization`（非 HttpOnly，`document.cookie` 可读）
 /// 是业务接口唯一必需凭证；同时带回 `auth_token` / `skey` / `ud_id` / 手机号（由
 /// `ORCHES-I-ACCOUNT-ENCRYPT` base64 解出）/ 展示名，交给适配器 `login_cookie` 解析。
@@ -2778,6 +2877,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在窗口内登录 Mega（mega.nz/login，邮箱+密码/通行密钥/两步验证均可），成功后自动导入会话（sid + 主密钥）并回到本程序"
         )));
+    } else if matches!(kind, DriveKind::Alipan) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请在阿里云盘登录页（www.alipan.com）扫码或用手机号登录，成功后自动导入并回到本程序"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -2870,6 +2973,8 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                     poll_cookies(&ws, kind)
                 } else if matches!(kind, DriveKind::Mega) {
                     poll_mega_credentials(&ws)
+                } else if matches!(kind, DriveKind::Alipan) {
+                    poll_alipan_credentials(&ws)
                 } else {
                     poll_cookies(&ws, kind)
                 };
@@ -3158,6 +3263,19 @@ mod tests {
             "sid": "fake-sid-0123456789abcdefghijklmnopqrstuvwxyz"
         })));
         assert!(!mega_session_ready(&json!({"sid": "", "k": ""})));
+    }
+
+    #[test]
+    fn alipan_login_url_domain_and_cookie_keys() {
+        assert_eq!(login_url(DriveKind::Alipan), "https://www.alipan.com/sign/in");
+        for d in ["alipan.com", ".alipan.com", "www.alipan.com", "auth.alipan.com", "aliyundrive.com", ".aliyundrive.com"] {
+            assert!(cookie_domain_matches(DriveKind::Alipan, d), "应匹配 {d}");
+        }
+        for d in ["notalipan.com", "alipan.com.evil.com", "aliyundrive.com.evil.com", "139.com", "baidu.com"] {
+            assert!(!cookie_domain_matches(DriveKind::Alipan, d), "不应匹配 {d}");
+        }
+        // Cookie 只是标记；真实凭证是 localStorage.token（由 poll_alipan_credentials 采集）
+        assert_eq!(required_cookie_keys(DriveKind::Alipan), &["ADRIVE_UID"]);
     }
 
     #[test]

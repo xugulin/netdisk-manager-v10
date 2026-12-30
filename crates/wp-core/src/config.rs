@@ -328,6 +328,7 @@ impl Default for AppConfig {
                 DriveConfig::new("weiyun", DriveKind::Weiyun, "腾讯微云"),
                 DriveConfig::new("ctfile", DriveKind::Ctfile, "城通网盘"),
                 DriveConfig::new("mega", DriveKind::Mega, "Mega"),
+                DriveConfig::new("alipan", DriveKind::Alipan, "阿里云盘"),
                 DriveConfig::new("local", DriveKind::Local, "本机"),
                 DriveConfig::new("demo", DriveKind::Fake, "演示网盘"),
             ],

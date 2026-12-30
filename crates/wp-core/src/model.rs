@@ -35,6 +35,8 @@ pub enum DriveKind {
     Ctfile,
     /// Mega（mega.nz，客户端端到端加密，网页登录态 sid + 主密钥）
     Mega,
+    /// 阿里云盘（alipan.com，网页登录态；Bearer access_token）
+    Alipan,
     /// 本机文件系统（用于「本机」浏览 / 跨盘对照 / 无账号演练）
     Local,
     /// 假网盘：内存样例数据，演示与测试用
@@ -42,7 +44,7 @@ pub enum DriveKind {
 }
 
 impl DriveKind {
-    pub const ALL: [DriveKind; 15] = [
+    pub const ALL: [DriveKind; 16] = [
         DriveKind::Baidu,
         DriveKind::Quark,
         DriveKind::Guangya,
@@ -56,6 +58,7 @@ impl DriveKind {
         DriveKind::Weiyun,
         DriveKind::Ctfile,
         DriveKind::Mega,
+        DriveKind::Alipan,
         DriveKind::Local,
         DriveKind::Fake,
     ];
@@ -76,6 +79,7 @@ impl DriveKind {
             DriveKind::Weiyun => "weiyun",
             DriveKind::Ctfile => "ctfile",
             DriveKind::Mega => "mega",
+            DriveKind::Alipan => "alipan",
             DriveKind::Local => "local",
             DriveKind::Fake => "fake",
         }
@@ -96,6 +100,7 @@ impl DriveKind {
             DriveKind::Weiyun => "腾讯微云",
             DriveKind::Ctfile => "城通网盘",
             DriveKind::Mega => "Mega",
+            DriveKind::Alipan => "阿里云盘",
             DriveKind::Local => "本机",
             DriveKind::Fake => "演示网盘",
         }
@@ -117,6 +122,7 @@ impl DriveKind {
             DriveKind::Weiyun => "W",
             DriveKind::Ctfile => "H",
             DriveKind::Mega => "K",
+            DriveKind::Alipan => "A",
             DriveKind::Local => "L",
             DriveKind::Fake => "D",
         }
@@ -138,6 +144,7 @@ impl DriveKind {
             DriveKind::Weiyun => [0, 162, 255],
             DriveKind::Ctfile => [0, 153, 102],
             DriveKind::Mega => [217, 39, 61],
+            DriveKind::Alipan => [255, 106, 0],
             DriveKind::Local => [110, 120, 135],
             DriveKind::Fake => [180, 140, 60],
         }

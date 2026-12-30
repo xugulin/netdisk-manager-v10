@@ -271,3 +271,25 @@
 | 目录打包下载 | 🟡 | `archiveFiles` + `task/get`（taskType=7）真机验证；统一接口按逐文件任务，暂未接入 |
 | 云添加（离线下载/BT） | ❌ | 网页端未发现对应接口 |
 | 其它 | — | `getUser` 为加密请求，不接（会员等级留空）；`/hcy/file/get`、`videoPreview`、`getWpsUrl` 未单独验证、适配器不依赖 |
+
+## 8. 阿里云盘（2026-12-31 新增，`crates/wp-drive-alipan/`）
+
+> 完整协议细节、真机记录与未验证清单见 [阿里云盘适配器](阿里云盘适配器.md)；这里只列与统一 `Drive` trait 的对照。
+> 基地址 `https://api.alipan.com`（等价 `https://api.aliyundrive.com`）；鉴权 `Authorization: Bearer <access_token>`（来自 `localStorage.token`，**不是 Cookie**）+ `X-Canary: client=web,app=adrive,version=v6.8.12` + `x-device-id`。
+
+| 能力 | 阿里云盘 | 说明 |
+|---|---|---|
+| 登录 | ✅ 内置浏览器（默认）/ 令牌（`localStorage.token` JSON / Bearer 头）；Cookie 页实为粘贴 token | 网页端扫码/手机号由内置浏览器承载；`poll_alipan_credentials` 读 `localStorage.token`；只给 Cookie 会明确报错 |
+| 账号信息 / 容量 | ✅ | `/v2/user/get` + `/adrive/v1/user/getUserCapacityInfo`（`drive_capacity_details`，字节） |
+| 列目录 / stat / 建目录 / 重命名 / 删除 / 移动 / 复制 | ✅ / ✅ / ✅ / ✅ / ✅ / ✅ / ✅ | `/adrive/v3/file/list`、`/adrive/v2/file/createWithFolders`、`/adrive/v3/file/update`、`/v2/recyclebin/trash`、`/adrive/v3/file/move`、`/v2/file/copy` |
+| 搜索 | ✅ | `/adrive/v3/file/search`（`name match "..."`，可 `and parent_file_id = "..."`；索引异步） |
+| 分类浏览 | ✅ | 同一搜索接口：`category = "video|audio|image|doc|app|zip|others"`（全盘）；`all` → `type = "file"` |
+| 上传 | ✅ | `/adrive/v2/file/createWithFolders`（SHA1 + `proof_code`（**MD5(token)** 偏移））→ 分片 PUT（**`Content-Type: " "` 单空格**）→ `/v2/file/complete`；>20 片 `/v2/file/get_upload_url` 续取；`rapid_upload` 秒传；0 字节可传 |
+| 下载 / 直链 | ✅ | `/v2/file/get_download_url`（900s，Range/206）→ OSS 预签名（GET 需带 `Referer`，`x-oss-additional-headers=referer`）；下载复用 wp-net |
+| 分享：创建 / 列表 / 取消 | ❌ | 网页端强制 `x-signature`（secp256k1 设备会话）；真机仅 Bearer 直连 `403 Forbidden`（create 提示「请升级至最新版本使用此功能」） |
+| 分享校验 / 转存 | ❌ 未接入（未验证） | 令牌/匿名/`list_by_share`/转存请求已按 bundle 逆向保留在 `src/share.rs`（`allow(dead_code)`），未接入 trait |
+| 回收站：列表 / 恢复 / 彻底删除 / 清空 | ✅ / ✅ / ✅ / ✅ | `/adrive/v2/recyclebin/list`（`order_by` 只能 `name`/`updated_at`）、`/v2/recyclebin/restore`（204）、`/v3/file/delete`（204）、清空=列表+逐条彻底删除（网页端无 clear 接口；E2E 不调用） |
+| 上传记录 | ❌ | 网页端传输列表为页面内存态，无服务端记录接口 |
+| 缩略图 | ✅ | 列表/搜索项 `thumbnail` CDN 直链（GET 200；无需登录头） |
+| 云添加（离线下载/BT） | ❌ | 网页端无对应接口 |
+| 其它 | — | 会员等级走 member/business 域未接入（`vip` 留空）；`/v2/file/get_path` 等未使用；目录内分类查询按 bundle 逆向未单独验证 |
