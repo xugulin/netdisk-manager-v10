@@ -110,6 +110,7 @@ fn real_main() -> i32 {
         DriveKind::Xunlei => wp_drive_xunlei::create(init),
         DriveKind::Unicom => wp_drive_unicom::create(init),
         DriveKind::Yidong => wp_drive_yidong::create(init),
+        DriveKind::PikPak => wp_drive_pikpak::create(init),
         DriveKind::Local => wp_drive::local::create(init),
         DriveKind::Fake => wp_drive::fake::create(init),
     };
