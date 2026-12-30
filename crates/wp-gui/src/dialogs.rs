@@ -56,6 +56,7 @@ fn drive_kind_desc(kind: DriveKind) -> &'static str {
         DriveKind::Xunlei => "手机验证码 / 账号密码 / 微信 / QQ / 迅雷App扫码（内置浏览器）+ 令牌；可多实例",
         DriveKind::Unicom => "手机短信登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Yidong => "手机短信登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
+        DriveKind::Weiyun => "微信 / QQ 扫码登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Local => "浏览与传输本机文件；单实例（已有则直接切换）",
         DriveKind::Fake => "内存演示数据、无需登录；用于界面与传输演练",
     }
@@ -1097,6 +1098,11 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                          Basic 开头的 authorization，或浏览器登录回传 JSON。\n\
                          可用内置浏览器完成手机短信登录后自动导入，无需手工复制。"
                     }
+                    DriveKind::Weiyun => {
+                        "腾讯微云令牌登录：可粘贴整段 Cookie（含 wyctoken，以及 weiyun_wx_openid / \
+                         openid / skey / p_skey 之一）或浏览器登录回传 JSON。\n\
+                         可用内置浏览器扫码登录后自动导入，无需手工复制。"
+                    }
                     _ => {
                         "光鸭令牌登录：可粘贴 access token，也可粘贴登录接口返回的 JSON（含 access_token/refresh_token）。"
                     }
@@ -1363,6 +1369,8 @@ fn cookie_required(kind: DriveKind) -> (&'static [&'static str], &'static [&'sta
         DriveKind::Unicom => (&["WoCloud-Web-Token"], &[]),
         // 移动云盘：authorization（Basic base64("pc:手机号:auth_token")）是唯一必需凭证
         DriveKind::Yidong => (&["authorization"], &[]),
+        // 腾讯微云：wyctoken 是 g_tk 与登录票据；身份凭证按登录方式（微信/QQ）不同，由适配器校验
+        DriveKind::Weiyun => (&["wyctoken"], &[]),
         _ => (&[], &[]),
     }
 }
@@ -1381,6 +1389,9 @@ fn cookie_howto(kind: DriveKind) -> &'static str {
         DriveKind::Yidong => {
             "获取：浏览器登录 yun.139.com → F12 → Application → Cookies → 复制 authorization（值为 Basic 开头）与 ud_id（以及 skey 更稳）；也可在「令牌」页粘贴整段 Cookie 或 authorization。"
         }
+        DriveKind::Weiyun => {
+            "获取：浏览器登录 www.weiyun.com → F12 → Application → Cookies → 复制 .weiyun.com 域下全部 Cookie（至少 wyctoken，以及 weiyun_wx_openid / uid_key 或 openid / access_token 或 skey / p_skey）；也可在「令牌」页粘贴整段 Cookie。"
+        }
         _ => "该网盘暂不支持 Cookie 登录。",
     }
 }
@@ -1393,6 +1404,7 @@ fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Xunlei => "https://pan.xunlei.com/",
         DriveKind::Unicom => "https://pan.wo.cn/login",
         DriveKind::Yidong => "https://yun.139.com/w/#/",
+        DriveKind::Weiyun => "https://www.weiyun.com/",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -1403,6 +1415,7 @@ fn cookie_placeholder(kind: DriveKind) -> &'static str {
         DriveKind::Quark => "__pus=...; __kps=...; __uid=...; __puus=...",
         DriveKind::Unicom => "WoCloud-Web-Token=...; （可整行粘贴 Cookie: ...；或改用「令牌」页粘贴 UUID/wocloudinfo）",
         DriveKind::Yidong => "authorization=Basic ...; ud_id=...; skey=...; （可整行粘贴 Cookie: ...）",
+        DriveKind::Weiyun => "wyctoken=...; wy_uf=2; weiyun_wx_openid=...; uid_key=...; （可整行粘贴 Cookie: ...）",
         _ => "Cookie",
     }
 }
@@ -1497,6 +1510,14 @@ mod login_tests {
         assert!(c.missing.is_empty());
         let c = cookie_check(DriveKind::Yidong, "ud_id=1194164538367249679; skey=abc");
         assert_eq!(c.missing, vec!["authorization"]);
+        // 腾讯微云：wyctoken 是必填项
+        let c = cookie_check(
+            DriveKind::Weiyun,
+            "wyctoken=1234567890; uin=10001; wy_uf=2; weiyun_wx_openid=o_fake",
+        );
+        assert!(c.missing.is_empty());
+        let c = cookie_check(DriveKind::Weiyun, "wy_uf=2; weiyun_wx_openid=o_fake");
+        assert_eq!(c.missing, vec!["wyctoken"]);
     }
 
     #[test]
@@ -2332,6 +2353,10 @@ fn browser_footer_hint(kind: DriveKind) -> &'static str {
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
         }
         DriveKind::Yidong => {
+            "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
+             如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
+        }
+        DriveKind::Weiyun => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
         }

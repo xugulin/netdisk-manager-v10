@@ -113,6 +113,8 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Unicom => "https://pan.wo.cn/login",
         // 移动云盘：打开 web 首页；未登录时页面自动展示短信登录框。
         DriveKind::Yidong => "https://yun.139.com/w/#/",
+        // 腾讯微云：打开官网首页（未登录显示微信/QQ 登录框；登录后跳到 /disk）
+        DriveKind::Weiyun => "https://www.weiyun.com/",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -143,6 +145,8 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         DriveKind::Unicom => &["WoCloud-Web-Token"],
         // 移动云盘主凭证：cookie `authorization`（Basic base64("pc:手机号:auth_token")，非 HttpOnly）
         DriveKind::Yidong => &["authorization"],
+        // 腾讯微云主票据：cookie `wyctoken`（作为 g_tk；身份凭证按微信/QQ 登录方式由适配器校验）
+        DriveKind::Weiyun => &["wyctoken"],
         _ => &[],
     }
 }
@@ -156,6 +160,8 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
         DriveKind::Xunlei => d == "xunlei.com" || d.ends_with(".xunlei.com"),
         DriveKind::Unicom => d == "wo.cn" || d.ends_with(".wo.cn"),
         DriveKind::Yidong => d == "139.com" || d.ends_with(".139.com"),
+        // 腾讯微云：登录 Cookie 在 .weiyun.com（www.weiyun.com / user.weiyun.com 等子域）
+        DriveKind::Weiyun => d == "weiyun.com" || d.ends_with(".weiyun.com"),
         _ => false,
     }
 }
@@ -322,6 +328,8 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         DriveKind::Unicom => "pan.wo.cn",
         // 移动云盘：登录态 Cookie 在 yun.139.com 域下
         DriveKind::Yidong => "yun.139.com",
+        // 腾讯微云：登录态 Cookie 在 .weiyun.com 域下
+        DriveKind::Weiyun => ".weiyun.com",
         _ => ".localhost",
     };
     for (i, key) in required_cookie_keys(kind).iter().enumerate() {
@@ -330,6 +338,9 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
             "11111111-2222-4333-8444-555555555555".to_string()
         } else if kind == DriveKind::Yidong {
             "Basic cGM6MTM4MDAwMDEyMzQ6ZmFrZS10b2tlbnwxfFJDU3wwfHNpZw==".to_string()
+        } else if kind == DriveKind::Weiyun {
+            // 验收注入：wyctoken 固定值即可通过「就绪」判定
+            "1234567890".to_string()
         } else {
             format!("wp_acceptance_{key}")
         };
@@ -339,6 +350,25 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
             "Network.setCookie",
             serde_json::json!({"name": key, "value": value, "domain": domain, "path": "/"}),
         );
+    }
+    // 腾讯微云：适配器还要求身份凭证（wyctoken 之外）；验收注入补一组假的微信 OpenID 登录态。
+    if kind == DriveKind::Weiyun {
+        for (i, (k, v)) in [
+            ("uin", "10001"),
+            ("wy_uf", "2"),
+            ("weiyun_wx_openid", "wp_acceptance_openid"),
+            ("weiyun_wx_access_token", "wp_acceptance_token"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let _ = cdp_call(
+                &mut ws,
+                100 + i as u64,
+                "Network.setCookie",
+                serde_json::json!({"name": k, "value": v, "domain": domain, "path": "/"}),
+            );
+        }
     }
     wp_core::log_info!("界面", "验收模式：已向内置登录窗口注入测试 Cookie（验证自动导入链路）");
     true
@@ -2123,6 +2153,69 @@ fn poll_yidong_credentials(ws_url: &str) -> std::result::Result<Option<String>, 
     Ok(Some(value.to_string()))
 }
 
+/// 腾讯微云：登录态全在 `.weiyun.com` 域的 Cookie 里（微信 OpenID 登录：`wyctoken`、
+/// `wy_uf=2`、`weiyun_wx_openid`、`uid_key`、`weiyun_wx_access_token`…；QQ 登录：`skey`/`p_skey`）。
+///
+/// 就绪判定：拿到 `wyctoken` 且至少有一个身份凭证 Cookie。返回 `{"source":"weiyun","cookie":"..."}`，
+/// 由适配器 `parse_login_input` 解析（不打印 Cookie 值）。
+fn poll_weiyun_credentials(ws_url: &str) -> std::result::Result<Option<String>, String> {
+    use std::collections::HashMap;
+    let cookies = fetch_cookies(ws_url)?;
+    // 同名 Cookie 取域更具体的（www.weiyun.com > .weiyun.com）
+    let mut best: HashMap<String, (i32, String)> = HashMap::new();
+    for c in &cookies {
+        if !cookie_domain_matches(DriveKind::Weiyun, &c.domain) || c.name.is_empty() || c.value.is_empty() {
+            continue;
+        }
+        let d = c.domain.trim_start_matches('.').to_ascii_lowercase();
+        let score = if d == "www.weiyun.com" {
+            30
+        } else if d.ends_with("weiyun.com") {
+            20
+        } else {
+            10
+        };
+        match best.get(&c.name) {
+            Some((old, _)) if *old >= score => {}
+            _ => {
+                best.insert(c.name.clone(), (score, c.value.clone()));
+            }
+        }
+    }
+    let has = |n: &str| best.get(n).map(|(_, v)| !v.is_empty()).unwrap_or(false);
+    let ticket = has("wyctoken");
+    let identity = has("weiyun_wx_openid")
+        || has("openid")
+        || has("weiyun_wx_access_token")
+        || has("access_token")
+        || has("p_skey")
+        || has("skey");
+    if !(ticket && identity) {
+        return Ok(None);
+    }
+    let mut names: Vec<&String> = best.keys().collect();
+    names.sort();
+    let cookie_line = names
+        .iter()
+        .map(|n| {
+            format!(
+                "{n}={}",
+                best.get(*n).map(|(_, v)| v.as_str()).unwrap_or("")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let uin = best
+        .get("uin")
+        .or_else(|| best.get("uid"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    // 只回传结构化 JSON；cookie 值由适配器写入本地会话文件，日志不落 Cookie。
+    Ok(Some(
+        json!({"source": "weiyun", "cookie": cookie_line, "uin": uin}).to_string(),
+    ))
+}
+
 /// 百度补偿导航策略：**只在登录已发生（有 BDUSS）但还缺 pan 域 STOKEN 时**导航，
 /// 且总次数有上限。登录前绝不能导航——会把用户正在填的短信/密码表单刷掉。
 fn should_nudge_pan(cookies: &[CdpCookie], nudges_done: u32) -> bool {
@@ -2295,6 +2388,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请使用手机短信登录移动云盘（yun.139.com），成功后自动导入并回到本程序"
         )));
+    } else if matches!(kind, DriveKind::Weiyun) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请在窗口中用微信或 QQ 扫码登录腾讯微云（www.weiyun.com），成功后自动导入并回到本程序"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -2373,6 +2470,8 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                     poll_unicom_credentials(&ws)
                 } else if matches!(kind, DriveKind::Yidong) {
                     poll_yidong_credentials(&ws)
+                } else if matches!(kind, DriveKind::Weiyun) {
+                    poll_weiyun_credentials(&ws)
                 } else {
                     poll_cookies(&ws, kind)
                 };
@@ -2536,6 +2635,18 @@ mod tests {
             assert!(!cookie_domain_matches(DriveKind::Yidong, d), "不应匹配 {d}");
         }
         assert_eq!(required_cookie_keys(DriveKind::Yidong), &["authorization"]);
+    }
+
+    #[test]
+    fn weiyun_login_url_domain_and_cookie_keys() {
+        assert_eq!(login_url(DriveKind::Weiyun), "https://www.weiyun.com/");
+        for d in ["weiyun.com", ".weiyun.com", "www.weiyun.com", ".www.weiyun.com", "user.weiyun.com"] {
+            assert!(cookie_domain_matches(DriveKind::Weiyun, d), "应匹配 {d}");
+        }
+        for d in ["notweiyun.com", "weiyun.com.evil.com", "qq.com", "139.com", "baidu.com"] {
+            assert!(!cookie_domain_matches(DriveKind::Weiyun, d), "不应匹配 {d}");
+        }
+        assert_eq!(required_cookie_keys(DriveKind::Weiyun), &["wyctoken"]);
     }
 
     #[test]
