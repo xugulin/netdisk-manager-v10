@@ -5381,6 +5381,7 @@ dependencies = [
  "wp-drive-pan123",
  "wp-drive-pikpak",
  "wp-drive-quark",
+ "wp-drive-tianyi",
  "wp-drive-unicom",
  "wp-drive-weiyun",
  "wp-drive-xunlei",
@@ -5648,6 +5649,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "wp-drive-tianyi"
+version = "1.0.9"
+dependencies = [
+ "aes",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "hmac",
+ "md-5",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tokio",
+ "uuid",
+ "wp-core",
+ "wp-drive",
+ "wp-net",
+]
+
+[[package]]
 name = "wp-drive-unicom"
 version = "1.0.9"
 dependencies = [
@@ -5763,6 +5786,7 @@ dependencies = [
  "wp-drive-pan123",
  "wp-drive-pikpak",
  "wp-drive-quark",
+ "wp-drive-tianyi",
  "wp-drive-unicom",
  "wp-drive-weiyun",
  "wp-drive-xunlei",

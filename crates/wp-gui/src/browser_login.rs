@@ -132,6 +132,8 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Mega => "https://mega.nz/login",
         // 阿里云盘：直接打开登录页（扫码/手机号）；登录后前端把 access_token 写入 localStorage.token。
         DriveKind::Alipan => "https://www.alipan.com/sign/in",
+        // 天翼云盘：直接打开 web 登录页（短信/扫码/密码由真实网页处理）。
+        DriveKind::Tianyi => "https://cloud.189.cn/web/login.html",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -181,6 +183,8 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         // 这里仅以登录后下发的 `ADRIVE_UID` 作为「已登录」的 Cookie 标记；就绪判定由
         // poll_alipan_credentials 读 localStorage.token 完成。
         DriveKind::Alipan => &["ADRIVE_UID"],
+        // 天翼云盘主凭证：cookie `COOKIE_LOGIN_USER`（HttpOnly，由 CDP Network.getAllCookies 读取）
+        DriveKind::Tianyi => &["COOKIE_LOGIN_USER"],
         _ => &[],
     }
 }
@@ -225,6 +229,10 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
                 || d.ends_with(".alipan.com")
                 || d == "aliyundrive.com"
                 || d.ends_with(".aliyundrive.com")
+        }
+        // 只认 cloud.189.cn / 189.cn 父域；登录 SSO 域（.e.189.cn）的 Cookie 不带进业务请求。
+        DriveKind::Tianyi => {
+            d == "cloud.189.cn" || d.ends_with(".cloud.189.cn") || d == "189.cn" || d == ".189.cn"
         }
         _ => false,
     }
@@ -406,6 +414,8 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         DriveKind::Mega => "mega.nz",
         // 阿里云盘：Cookie 在 www.alipan.com 域下；真正的凭证 localStorage.token 另行注入
         DriveKind::Alipan => "www.alipan.com",
+        // 天翼云盘：登录态 Cookie 在 cloud.189.cn 域下
+        DriveKind::Tianyi => "cloud.189.cn",
         _ => ".localhost",
     };
     if kind == DriveKind::Alipan {
@@ -450,6 +460,8 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
             }
         } else if kind == DriveKind::Alipan {
             "eyJ1aWQiOiJ3cF9hY2NlcHRhbmNlIn0=".to_string()
+        } else if kind == DriveKind::Tianyi {
+            "wp_acceptance_cookie_login_user".to_string()
         } else {
             format!("wp_acceptance_{key}")
         };
@@ -2679,6 +2691,13 @@ fn mega_session_ready(v: &Value) -> bool {
 
 /// 百度补偿导航策略：**只在登录已发生（有 BDUSS）但还缺 pan 域 STOKEN 时**导航，
 /// 且总次数有上限。登录前绝不能导航——会把用户正在填的短信/密码表单刷掉。
+/// 天翼云盘网页登录态采集：`COOKIE_LOGIN_USER` / `JSESSIONID` 都是 **HttpOnly**，
+/// `document.cookie` 读不到，因此走 `Network.getAllCookies`（与 `poll_cookies` 同一路径）；
+/// 这里显式包一层，便于日志与后续扩展。
+fn poll_tianyi_credentials(ws_url: &str) -> std::result::Result<Option<String>, String> {
+    poll_cookies(ws_url, DriveKind::Tianyi)
+}
+
 fn should_nudge_pan(cookies: &[CdpCookie], nudges_done: u32) -> bool {
     if nudges_done >= 5 {
         return false;
@@ -2881,6 +2900,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在阿里云盘登录页（www.alipan.com）扫码或用手机号登录，成功后自动导入并回到本程序"
         )));
+    } else if matches!(kind, DriveKind::Tianyi) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请在天翼云盘登录页（cloud.189.cn）完成登录（短信/扫码/密码均可），成功后自动导入并回到本程序"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -2975,6 +2998,8 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                     poll_mega_credentials(&ws)
                 } else if matches!(kind, DriveKind::Alipan) {
                     poll_alipan_credentials(&ws)
+                } else if matches!(kind, DriveKind::Tianyi) {
+                    poll_tianyi_credentials(&ws)
                 } else {
                     poll_cookies(&ws, kind)
                 };
@@ -3276,6 +3301,21 @@ mod tests {
         }
         // Cookie 只是标记；真实凭证是 localStorage.token（由 poll_alipan_credentials 采集）
         assert_eq!(required_cookie_keys(DriveKind::Alipan), &["ADRIVE_UID"]);
+    }
+
+    #[test]
+    fn tianyi_login_url_domain_and_cookie_keys() {
+        assert_eq!(
+            login_url(DriveKind::Tianyi),
+            "https://cloud.189.cn/web/login.html"
+        );
+        for d in ["189.cn", ".189.cn", "cloud.189.cn", ".cloud.189.cn"] {
+            assert!(cookie_domain_matches(DriveKind::Tianyi, d), "应匹配 {d}");
+        }
+        for d in ["not189.cn", "189.cn.evil.com", ".e.189.cn", "open.e.189.cn", "139.com", "baidu.com"] {
+            assert!(!cookie_domain_matches(DriveKind::Tianyi, d), "不应匹配 {d}");
+        }
+        assert_eq!(required_cookie_keys(DriveKind::Tianyi), &["COOKIE_LOGIN_USER"]);
     }
 
     #[test]

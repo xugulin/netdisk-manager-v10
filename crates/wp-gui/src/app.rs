@@ -1392,6 +1392,7 @@ impl App {
             DriveKind::Ctfile => wp_drive_ctfile::create(init),
             DriveKind::Mega => wp_drive_mega::create(init),
             DriveKind::Alipan => wp_drive_alipan::create(init),
+            DriveKind::Tianyi => wp_drive_tianyi::create(init),
             DriveKind::Local => wp_drive::local::create(init),
             DriveKind::Fake => wp_drive::fake::create(init),
         };
@@ -2741,9 +2742,10 @@ impl App {
                             || err.contains("未找到内置");
                         // 联通 / 移动云盘 / PikPak / 谷歌云盘没有扫码接口：缺内核时不能切到扫码，改切 Cookie 手动入口。
                         // 联通 / 移动云盘 / Mega 没有扫码接口：缺内核时不能切到扫码，改切 Cookie 手动入口。
+                        // 联通 / 移动 / 天翼云盘没有扫码接口：缺内核时不能切到扫码，改切 Cookie 手动入口。
                         let is_unicom = self
                             .slot_by_id(&drive)
-                            .map(|s| matches!(s.cfg.kind, DriveKind::Unicom | DriveKind::Yidong | DriveKind::PikPak | DriveKind::Gdrive | DriveKind::Pan123 | DriveKind::Weiyun | DriveKind::Ctfile | DriveKind::Mega | DriveKind::Alipan))
+                            .map(|s| matches!(s.cfg.kind, DriveKind::Unicom | DriveKind::Yidong | DriveKind::PikPak | DriveKind::Gdrive | DriveKind::Pan123 | DriveKind::Weiyun | DriveKind::Ctfile | DriveKind::Mega | DriveKind::Alipan | DriveKind::Tianyi))
                             .unwrap_or(false);
                         if let Some(Dialog::Login(login)) = self.dialog.as_mut() {
                             if login.drive == drive {
@@ -3950,7 +3952,7 @@ impl App {
             let is_xunlei = slot.cfg.kind == DriveKind::Xunlei;
             let is_unicom = matches!(
                 slot.cfg.kind,
-                DriveKind::Unicom | DriveKind::Yidong | DriveKind::PikPak | DriveKind::Gdrive | DriveKind::Pan123 | DriveKind::Weiyun | DriveKind::Ctfile | DriveKind::Mega | DriveKind::Alipan
+                DriveKind::Unicom | DriveKind::Yidong | DriveKind::PikPak | DriveKind::Gdrive | DriveKind::Pan123 | DriveKind::Weiyun | DriveKind::Ctfile | DriveKind::Mega | DriveKind::Alipan | DriveKind::Tianyi
             );
             // 旧版迅雷登录方式（Qr/Password/Sms）统一映射到新版「迅雷」分类。
             let preferred = match preferred_raw {
@@ -3966,6 +3968,7 @@ impl App {
             dlg.caps = caps;
             // 联通 / 移动云盘网页端要手机短信登录、谷歌云盘要 Google 账号登录，默认直接走内置浏览器；Cookie/Token 仍保留为手动入口。
             // 联通 / 移动云盘 / Mega 网页端需短信或网页登录，默认直接走内置浏览器；Cookie/Token 仍保留为手动入口。
+            // 联通 / 移动 / 天翼云盘网页端要手机短信登录，默认直接走内置浏览器；Cookie/Token 仍保留为手动入口。
             let fallback = if is_unicom {
                 LoginTab::Browser
             } else if is_xunlei {

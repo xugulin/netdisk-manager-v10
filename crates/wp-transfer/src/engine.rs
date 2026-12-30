@@ -2310,6 +2310,7 @@ fn default_instance_concurrency(kind: DriveKind) -> usize {
         DriveKind::Mega => 4,
         // 阿里云盘：保守 4 并发，避免触发风控。
         DriveKind::Alipan => 4,
+        DriveKind::Tianyi => 4,
         DriveKind::Baidu => 4,
         DriveKind::Quark => 4,
         DriveKind::Local | DriveKind::Fake => 16,

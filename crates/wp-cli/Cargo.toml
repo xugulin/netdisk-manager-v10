@@ -26,6 +26,7 @@ wp-drive-weiyun.workspace = true
 wp-drive-ctfile.workspace = true
 wp-drive-mega.workspace = true
 wp-drive-alipan.workspace = true
+wp-drive-tianyi.workspace = true
 wp-stream.workspace = true
 wp-transfer.workspace = true
 reqwest.workspace = true
