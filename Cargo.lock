@@ -5375,6 +5375,7 @@ dependencies = [
  "wp-drive-guangya",
  "wp-drive-quark",
  "wp-drive-unicom",
+ "wp-drive-weiyun",
  "wp-drive-xunlei",
  "wp-drive-yidong",
  "wp-stream",
@@ -5513,6 +5514,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "wp-drive-weiyun"
+version = "1.0.9"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "wp-core",
+ "wp-drive",
+ "wp-net",
+]
+
+[[package]]
 name = "wp-drive-xunlei"
 version = "1.0.9"
 dependencies = [
@@ -5579,6 +5599,7 @@ dependencies = [
  "wp-drive-guangya",
  "wp-drive-quark",
  "wp-drive-unicom",
+ "wp-drive-weiyun",
  "wp-drive-xunlei",
  "wp-drive-yidong",
  "wp-media",
