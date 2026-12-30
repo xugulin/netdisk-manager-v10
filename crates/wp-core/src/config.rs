@@ -320,6 +320,7 @@ impl Default for AppConfig {
                 DriveConfig::new("guangya", DriveKind::Guangya, "光鸭云盘"),
                 DriveConfig::new("xunlei", DriveKind::Xunlei, "迅雷云盘"),
                 DriveConfig::new("unicom", DriveKind::Unicom, "联通云盘"),
+                DriveConfig::new("yidong", DriveKind::Yidong, "移动云盘"),
                 DriveConfig::new("local", DriveKind::Local, "本机"),
                 DriveConfig::new("demo", DriveKind::Fake, "演示网盘"),
             ],

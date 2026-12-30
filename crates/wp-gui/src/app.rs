@@ -1383,6 +1383,7 @@ impl App {
             DriveKind::Guangya => wp_drive_guangya::create(init),
             DriveKind::Xunlei => wp_drive_xunlei::create(init),
             DriveKind::Unicom => wp_drive_unicom::create(init),
+            DriveKind::Yidong => wp_drive_yidong::create(init),
             DriveKind::Local => wp_drive::local::create(init),
             DriveKind::Fake => wp_drive::fake::create(init),
         };
@@ -2730,10 +2731,10 @@ impl App {
                         let no_kernel = err.contains("登录内核")
                             || err.contains("找不到内置")
                             || err.contains("未找到内置");
-                        // 联通没有扫码接口：缺内核时不能切到扫码，改切 Cookie 手动入口。
+                        // 联通 / 移动云盘没有扫码接口：缺内核时不能切到扫码，改切 Cookie 手动入口。
                         let is_unicom = self
                             .slot_by_id(&drive)
-                            .map(|s| s.cfg.kind == DriveKind::Unicom)
+                            .map(|s| matches!(s.cfg.kind, DriveKind::Unicom | DriveKind::Yidong))
                             .unwrap_or(false);
                         if let Some(Dialog::Login(login)) = self.dialog.as_mut() {
                             if login.drive == drive {
@@ -3938,7 +3939,7 @@ impl App {
             let kind_key = slot.cfg.kind.slug().to_string();
             let preferred_raw = self.login_tabs.get(&kind_key).copied();
             let is_xunlei = slot.cfg.kind == DriveKind::Xunlei;
-            let is_unicom = slot.cfg.kind == DriveKind::Unicom;
+            let is_unicom = matches!(slot.cfg.kind, DriveKind::Unicom | DriveKind::Yidong);
             // 旧版迅雷登录方式（Qr/Password/Sms）统一映射到新版「迅雷」分类。
             let preferred = match preferred_raw {
                 Some(LoginTab::Qr) | Some(LoginTab::Password) | Some(LoginTab::Sms)
@@ -3951,7 +3952,7 @@ impl App {
             };
             let mut dlg = LoginDialog::new(id.clone());
             dlg.caps = caps;
-            // 联通网页端要手机短信登录，默认直接走内置浏览器；Cookie/Token 仍保留为手动入口。
+            // 联通 / 移动云盘网页端要手机短信登录，默认直接走内置浏览器；Cookie/Token 仍保留为手动入口。
             let fallback = if is_unicom {
                 LoginTab::Browser
             } else if is_xunlei {

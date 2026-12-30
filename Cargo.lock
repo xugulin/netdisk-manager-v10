@@ -5348,7 +5348,7 @@ dependencies = [
 
 [[package]]
 name = "wp-ai"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -5362,7 +5362,7 @@ dependencies = [
 
 [[package]]
 name = "wp-cli"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "base64 0.22.1",
  "reqwest",
@@ -5376,13 +5376,14 @@ dependencies = [
  "wp-drive-quark",
  "wp-drive-unicom",
  "wp-drive-xunlei",
+ "wp-drive-yidong",
  "wp-stream",
  "wp-transfer",
 ]
 
 [[package]]
 name = "wp-core"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "aho-corasick",
  "chrono",
@@ -5397,7 +5398,7 @@ dependencies = [
 
 [[package]]
 name = "wp-danmaku"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -5406,7 +5407,7 @@ dependencies = [
 
 [[package]]
 name = "wp-drive"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5423,7 +5424,7 @@ dependencies = [
 
 [[package]]
 name = "wp-drive-baidu"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5445,7 +5446,7 @@ dependencies = [
 
 [[package]]
 name = "wp-drive-guangya"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5467,7 +5468,7 @@ dependencies = [
 
 [[package]]
 name = "wp-drive-quark"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5489,7 +5490,7 @@ dependencies = [
 
 [[package]]
 name = "wp-drive-unicom"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "aes",
  "async-trait",
@@ -5513,7 +5514,7 @@ dependencies = [
 
 [[package]]
 name = "wp-drive-xunlei"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5534,8 +5535,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "wp-drive-yidong"
+version = "1.0.9"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "md-5",
+ "percent-encoding",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
+ "wp-core",
+ "wp-drive",
+ "wp-net",
+]
+
+[[package]]
 name = "wp-gui"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5558,6 +5580,7 @@ dependencies = [
  "wp-drive-quark",
  "wp-drive-unicom",
  "wp-drive-xunlei",
+ "wp-drive-yidong",
  "wp-media",
  "wp-media-mpv",
  "wp-net",
@@ -5569,7 +5592,7 @@ dependencies = [
 
 [[package]]
 name = "wp-media"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -5578,7 +5601,7 @@ dependencies = [
 
 [[package]]
 name = "wp-media-mpv"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "eframe",
  "egui",
@@ -5593,7 +5616,7 @@ dependencies = [
 
 [[package]]
 name = "wp-net"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5615,7 +5638,7 @@ dependencies = [
 
 [[package]]
 name = "wp-stream"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -5629,7 +5652,7 @@ dependencies = [
 
 [[package]]
 name = "wp-subtitle"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -5638,7 +5661,7 @@ dependencies = [
 
 [[package]]
 name = "wp-transfer"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "async-trait",
  "chrono",

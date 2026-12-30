@@ -111,6 +111,8 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Xunlei => "https://pan.xunlei.com/",
         // 联通网页端需要手机短信登录，直接打开登录页（不自动点任何按钮）。
         DriveKind::Unicom => "https://pan.wo.cn/login",
+        // 移动云盘：打开 web 首页；未登录时页面自动展示短信登录框。
+        DriveKind::Yidong => "https://yun.139.com/w/#/",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -139,6 +141,8 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         DriveKind::Xunlei => &[],
         // 联通网页登录态主凭证：WoCloud-Web-Token（值为带引号的 UUID）
         DriveKind::Unicom => &["WoCloud-Web-Token"],
+        // 移动云盘主凭证：cookie `authorization`（Basic base64("pc:手机号:auth_token")，非 HttpOnly）
+        DriveKind::Yidong => &["authorization"],
         _ => &[],
     }
 }
@@ -151,6 +155,7 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
         DriveKind::Quark => d == "quark.cn" || d.ends_with(".quark.cn"),
         DriveKind::Xunlei => d == "xunlei.com" || d.ends_with(".xunlei.com"),
         DriveKind::Unicom => d == "wo.cn" || d.ends_with(".wo.cn"),
+        DriveKind::Yidong => d == "139.com" || d.ends_with(".139.com"),
         _ => false,
     }
 }
@@ -315,12 +320,16 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         DriveKind::Quark => ".quark.cn",
         // 联通：Cookie 需在 pan.wo.cn 域下，否则页面读不到、document.cookie 也不含它
         DriveKind::Unicom => "pan.wo.cn",
+        // 移动云盘：登录态 Cookie 在 yun.139.com 域下
+        DriveKind::Yidong => "yun.139.com",
         _ => ".localhost",
     };
     for (i, key) in required_cookie_keys(kind).iter().enumerate() {
         // 联通的就绪判定要求 WoCloud-Web-Token 是 UUID；验收注入用固定 UUID 才能走通链路
         let value = if kind == DriveKind::Unicom {
             "11111111-2222-4333-8444-555555555555".to_string()
+        } else if kind == DriveKind::Yidong {
+            "Basic cGM6MTM4MDAwMDEyMzQ6ZmFrZS10b2tlbnwxfFJDU3wwfHNpZw==".to_string()
         } else {
             format!("wp_acceptance_{key}")
         };
@@ -2056,6 +2065,64 @@ fn poll_unicom_credentials(ws_url: &str) -> std::result::Result<Option<String>, 
     Ok(Some(value.to_string()))
 }
 
+/// 移动云盘网页登录态采集：cookie `authorization`（非 HttpOnly，`document.cookie` 可读）
+/// 是业务接口唯一必需凭证；同时带回 `auth_token` / `skey` / `ud_id` / 手机号（由
+/// `ORCHES-I-ACCOUNT-ENCRYPT` base64 解出）/ 展示名，交给适配器 `login_cookie` 解析。
+///
+/// 就绪判定：`authorization` 以 `Basic ` 开头（未就绪返回空串，Rust 侧继续轮询）。
+fn poll_yidong_credentials(ws_url: &str) -> std::result::Result<Option<String>, String> {
+    let mut s = ws_connect(ws_url)?;
+    let expr = r#"(function(){try{
+      var cookies = '';
+      try { cookies = document.cookie || ''; } catch(e) { cookies = ''; }
+      function getCookie(name){
+        var m = cookies.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]*)'));
+        return m ? m[1] : '';
+      }
+      function dec(v){ try { return decodeURIComponent(v); } catch(e) { return v; } }
+      function unq(v){ return String(v || '').replace(/^"+|"+$/g, ''); }
+      var auth = unq(dec(getCookie('authorization')));
+      if (!/^Basic\s+/i.test(auth)) { return ''; }
+      var out = {
+        authorization: auth,
+        auth_token: unq(dec(getCookie('auth_token'))),
+        skey: dec(getCookie('skey')),
+        ud_id: dec(getCookie('ud_id')),
+        cookies: cookies
+      };
+      var enc = dec(getCookie('ORCHES-I-ACCOUNT-ENCRYPT'));
+      if (enc) { try { var phone = atob(enc); if (/^\d+$/.test(phone)) { out.account = phone; } } catch(e) {} }
+      var simp = dec(getCookie('ORCHES-I-ACCOUNT-SIMPLIFY'));
+      if (simp) { out.simplify = unq(simp); }
+      var ui = dec(getCookie('userInfo'));
+      if (ui) {
+        try { var pc = JSON.parse(ui); if (pc && pc.extMsg && pc.extMsg.provCode) { out.prov_code = pc.extMsg.provCode; } } catch(e) {}
+      }
+      return JSON.stringify(out);
+    }catch(e){return '';}})()"#;
+    let result = cdp_call(
+        &mut s,
+        1,
+        "Runtime.evaluate",
+        json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
+    )?;
+    let value = result
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(value) else {
+        return Ok(None);
+    };
+    if !v.is_object() {
+        return Ok(None);
+    }
+    Ok(Some(value.to_string()))
+}
+
 /// 百度补偿导航策略：**只在登录已发生（有 BDUSS）但还缺 pan 域 STOKEN 时**导航，
 /// 且总次数有上限。登录前绝不能导航——会把用户正在填的短信/密码表单刷掉。
 fn should_nudge_pan(cookies: &[CdpCookie], nudges_done: u32) -> bool {
@@ -2224,6 +2291,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请使用手机短信登录联通云盘，成功后自动导入并回到本程序"
         )));
+    } else if matches!(kind, DriveKind::Yidong) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请使用手机短信登录移动云盘（yun.139.com），成功后自动导入并回到本程序"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -2300,6 +2371,8 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                     poll_xunlei_credentials(&ws)
                 } else if matches!(kind, DriveKind::Unicom) {
                     poll_unicom_credentials(&ws)
+                } else if matches!(kind, DriveKind::Yidong) {
+                    poll_yidong_credentials(&ws)
                 } else {
                     poll_cookies(&ws, kind)
                 };
@@ -2451,6 +2524,18 @@ mod tests {
             assert!(!cookie_domain_matches(DriveKind::Unicom, d), "不应匹配 {d}");
         }
         assert_eq!(required_cookie_keys(DriveKind::Unicom), &["WoCloud-Web-Token"]);
+    }
+
+    #[test]
+    fn yidong_login_url_domain_and_cookie_keys() {
+        assert_eq!(login_url(DriveKind::Yidong), "https://yun.139.com/w/#/");
+        for d in ["139.com", ".139.com", "yun.139.com", ".yun.139.com", "share-kd-njs.yun.139.com"] {
+            assert!(cookie_domain_matches(DriveKind::Yidong, d), "应匹配 {d}");
+        }
+        for d in ["not139.com", "139.com.evil.com", "wo.cn", "baidu.com"] {
+            assert!(!cookie_domain_matches(DriveKind::Yidong, d), "不应匹配 {d}");
+        }
+        assert_eq!(required_cookie_keys(DriveKind::Yidong), &["authorization"]);
     }
 
     #[test]

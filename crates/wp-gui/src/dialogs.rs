@@ -55,6 +55,7 @@ fn drive_kind_desc(kind: DriveKind) -> &'static str {
         DriveKind::Guangya => "扫码 / 短信 / 令牌；可加多个账号实例",
         DriveKind::Xunlei => "手机验证码 / 账号密码 / 微信 / QQ / 迅雷App扫码（内置浏览器）+ 令牌；可多实例",
         DriveKind::Unicom => "手机短信登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
+        DriveKind::Yidong => "手机短信登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Local => "浏览与传输本机文件；单实例（已有则直接切换）",
         DriveKind::Fake => "内存演示数据、无需登录；用于界面与传输演练",
     }
@@ -1091,6 +1092,11 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                          也可粘贴 localStorage 里的 wocloudinfo（base64）或整段登录回传 JSON。\n\
                          可用内置浏览器完成手机短信登录后自动导入，无需手工复制。"
                     }
+                    DriveKind::Yidong => {
+                        "移动云盘令牌登录：可粘贴整段 Cookie（含 authorization、ud_id、skey）、\
+                         Basic 开头的 authorization，或浏览器登录回传 JSON。\n\
+                         可用内置浏览器完成手机短信登录后自动导入，无需手工复制。"
+                    }
                     _ => {
                         "光鸭令牌登录：可粘贴 access token，也可粘贴登录接口返回的 JSON（含 access_token/refresh_token）。"
                     }
@@ -1355,6 +1361,8 @@ fn cookie_required(kind: DriveKind) -> (&'static [&'static str], &'static [&'sta
         DriveKind::Baidu => (&["BDUSS", "STOKEN"], &[]),
         DriveKind::Quark => (&["__kps", "__uid"], &["__puus"]),
         DriveKind::Unicom => (&["WoCloud-Web-Token"], &[]),
+        // 移动云盘：authorization（Basic base64("pc:手机号:auth_token")）是唯一必需凭证
+        DriveKind::Yidong => (&["authorization"], &[]),
         _ => (&[], &[]),
     }
 }
@@ -1370,6 +1378,9 @@ fn cookie_howto(kind: DriveKind) -> &'static str {
         DriveKind::Unicom => {
             "获取：浏览器登录 pan.wo.cn（手机短信）→ F12 → Application → Cookies → 复制 WoCloud-Web-Token（值为带引号的 UUID）；也可在「令牌」页粘贴 UUID 或 wocloudinfo。"
         }
+        DriveKind::Yidong => {
+            "获取：浏览器登录 yun.139.com → F12 → Application → Cookies → 复制 authorization（值为 Basic 开头）与 ud_id（以及 skey 更稳）；也可在「令牌」页粘贴整段 Cookie 或 authorization。"
+        }
         _ => "该网盘暂不支持 Cookie 登录。",
     }
 }
@@ -1381,6 +1392,7 @@ fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Guangya => "https://www.guangya.com/",
         DriveKind::Xunlei => "https://pan.xunlei.com/",
         DriveKind::Unicom => "https://pan.wo.cn/login",
+        DriveKind::Yidong => "https://yun.139.com/w/#/",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -1390,6 +1402,7 @@ fn cookie_placeholder(kind: DriveKind) -> &'static str {
         DriveKind::Baidu => "BDUSS=...; STOKEN=...; （可整行粘贴 Cookie: ...）",
         DriveKind::Quark => "__pus=...; __kps=...; __uid=...; __puus=...",
         DriveKind::Unicom => "WoCloud-Web-Token=...; （可整行粘贴 Cookie: ...；或改用「令牌」页粘贴 UUID/wocloudinfo）",
+        DriveKind::Yidong => "authorization=Basic ...; ud_id=...; skey=...; （可整行粘贴 Cookie: ...）",
         _ => "Cookie",
     }
 }
@@ -1476,6 +1489,14 @@ mod login_tests {
         assert!(c.missing.is_empty());
         let c = cookie_check(DriveKind::Unicom, "clientId=1001000021");
         assert_eq!(c.missing, vec!["WoCloud-Web-Token"]);
+        // 移动云盘：authorization 是必填项
+        let c = cookie_check(
+            DriveKind::Yidong,
+            "authorization=Basic cGM6MTM4MDAwMDEyMzQ6ZmFrZS10b2tlbnwxfFJDU3wwfHNpZw==; ud_id=1194164538367249679",
+        );
+        assert!(c.missing.is_empty());
+        let c = cookie_check(DriveKind::Yidong, "ud_id=1194164538367249679; skey=abc");
+        assert_eq!(c.missing, vec!["authorization"]);
     }
 
     #[test]
@@ -2277,6 +2298,12 @@ fn browser_tab_hint(kind: DriveKind) -> &'static str {
              （wocloudinfo / deviceId）与 Cookie 并导入，无需手工复制。\n\
              也可在「Cookie」页粘贴 WoCloud-Web-Token，或在「令牌」页粘贴 UUID / wocloudinfo。"
         }
+        DriveKind::Yidong => {
+            "移动云盘网页端需要手机短信登录：内置窗口会打开 yun.139.com，\n\
+             在窗口里用手机号 + 短信验证码完成登录后，自动读取登录 Cookie\n\
+             （authorization / auth_token / skey / ud_id）并导入，无需手工复制。\n\
+             也可在「Cookie」页粘贴整段 Cookie，或在「令牌」页粘贴 authorization / 回传 JSON。"
+        }
         _ => {
             "百度/夸克「短信登录」在网页风控组件里，纯接口走不通。\n\
              程序自带一个**只用于登录的 Chromium 内核**（不打开你系统里的浏览器），\n\
@@ -2301,6 +2328,10 @@ fn browser_footer_hint(kind: DriveKind) -> &'static str {
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「令牌」页粘贴登录态。"
         }
         DriveKind::Unicom => {
+            "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
+             如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
+        }
+        DriveKind::Yidong => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
         }

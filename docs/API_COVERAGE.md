@@ -249,3 +249,25 @@
 | 上传记录 | ✅ | `QueryUploadLog` |
 | 缩略图 | ✅ | 条目 `thumbUrl` 直链 |
 | 云添加（离线下载/BT） | ❌ | 网页端无对应接口 |
+
+## 7. 移动云盘（2026-12-31 新增，`crates/wp-drive-yidong/`）
+
+> 本节的完整协议细节见 [移动云盘适配器](移动云盘适配器.md)；这里只列与统一 `Drive` trait 的对照。
+
+| 能力 | 移动云盘 | 说明 |
+|---|---|---|
+| 登录 | ✅ 内置浏览器（默认）/ Cookie / 令牌 | 网页端无扫码/短信 API；短信登录由内置浏览器承载；采集 Cookie `authorization`（非 HttpOnly） |
+| 账号信息 / 容量 | ✅ | Cookie（`ud_id` / `ORCHES-I-ACCOUNT-*`）+ `POST /user/disk/quota/detail`（MB→字节） |
+| 列目录 / stat / 建目录 / 重命名 / 删除 / 移动 / 复制 | ✅ / ✅ / ✅ / ✅ / ✅ / ✅ / ✅ | `/hcy/file/list`、`/hcy/file/create`、`/hcy/file/update`、`/hcy/recyclebin/batchTrash`、`/hcy/file/batchMove`、`/hcy/file/batchCopy`（批量 task 轮询 `/hcy/task/get`） |
+| 搜索 | ✅ | `search-njs.yun.139.com/search/SearchFile`（索引异步；根为 `"root"`） |
+| 分类浏览 | ✅ | `/hcy/file/search` + `categoryList:["image"|"audio"|"video"|"doc"|"others"]`（全盘递归） |
+| 上传 | ✅ | `/hcy/file/create`（SHA256+partInfos）→ PUT 预签名 → `/hcy/file/complete`；≤200MB 单分片、20MB 分片、100 片/批（>2GB `getUploadUrl` 未真机）；同名覆盖=先移回收站再传，同哈希复用 |
+| 下载 / 直链 | ✅ | `/hcy/file/getDownloadUrl` → OBS/EOS 预签名（900s，Range 206，HEAD 403）；下载复用 wp-net |
+| 分享：创建 / 列表 / 取消 | ✅ / ✅ / ✅ | share-kd `getOutLink`；旧网关 `getOutLinkList` / `delOutLink`（只带 `mcloud-skey`） |
+| 分享校验 / 转存 | ✅ / 🟡 | `getOutLinkInfoV6`；`createOuterLinkBatchOprTask` 按 shareweb 逆向实现，同账号被拒 `200000401`，异账号未正向验证 |
+| 回收站：列表 / 恢复 / 彻底删除 / 清空 | ✅ / ✅ / ✅ / ✅ | `recyclebin/list` / `batchRestore` / `file/batchDelete`（注意：文件接口的 batchDelete 才是永久删除）/ `recyclebin/clear` |
+| 上传记录 | ❌ | 网页「传输列表」为页面内存态，未发现服务端记录接口 |
+| 缩略图 | ✅ | `thumbnailUrls[{style,url}]`（CDN 无需登录头） |
+| 目录打包下载 | 🟡 | `archiveFiles` + `task/get`（taskType=7）真机验证；统一接口按逐文件任务，暂未接入 |
+| 云添加（离线下载/BT） | ❌ | 网页端未发现对应接口 |
+| 其它 | — | `getUser` 为加密请求，不接（会员等级留空）；`/hcy/file/get`、`videoPreview`、`getWpsUrl` 未单独验证、适配器不依赖 |
