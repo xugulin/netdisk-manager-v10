@@ -20,6 +20,7 @@ fn kind_options() -> Vec<(String, String, DriveKind)> {
         ("unicom".into(), "联通云盘".into(), DriveKind::Unicom),
         ("yidong".into(), "移动云盘".into(), DriveKind::Yidong),
         ("feijipan".into(), "小飞机网盘".into(), DriveKind::Feijipan),
+        ("pikpak".into(), "PikPak".into(), DriveKind::PikPak),
     ]
 }
 

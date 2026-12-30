@@ -57,6 +57,7 @@ fn drive_kind_desc(kind: DriveKind) -> &'static str {
         DriveKind::Unicom => "手机短信登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Yidong => "手机短信登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Feijipan => "内置浏览器登录（账号密码 / App 扫码，自动导入 appToken）+ 令牌 / Cookie；可多实例",
+        DriveKind::PikPak => "邮箱/手机/第三方账号登录（内置浏览器，自动导入 OAuth 令牌）+ 令牌 / 登录态 JSON；可多实例",
         DriveKind::Local => "浏览与传输本机文件；单实例（已有则直接切换）",
         DriveKind::Fake => "内存演示数据、无需登录；用于界面与传输演练",
     }
@@ -1103,6 +1104,12 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                          common.appToken），也可粘贴 `appToken=...;` 文本或浏览器登录回传 JSON。\n\
                          可用内置浏览器完成登录（账号密码 / App 扫码）后自动导入，无需手工复制。"
                     }
+                    DriveKind::PikPak => {
+                        "PikPak 登录态：粘贴内置浏览器登录后 localStorage 里的\
+                         credentials_YUMx5nI8ZU8Ap8pm 整段 JSON（含 access_token / refresh_token / sub），\
+                         或整段登录回传 JSON / access_token（eyJ 开头）/ refresh_token（os. 开头）。\n\
+                         可用内置浏览器登录后自动导入，无需手工复制。"
+                    }
                     _ => {
                         "光鸭令牌登录：可粘贴 access token，也可粘贴登录接口返回的 JSON（含 access_token/refresh_token）。"
                     }
@@ -1371,6 +1378,9 @@ fn cookie_required(kind: DriveKind) -> (&'static [&'static str], &'static [&'sta
         DriveKind::Yidong => (&["authorization"], &[]),
         // 小飞机网盘：appToken（localStorage 的 common.appToken）是唯一必需凭证
         DriveKind::Feijipan => (&["appToken"], &[]),
+        // PikPak：业务接口用 OAuth Bearer；手动导入时至少要有 access_token
+        // （Cookie 页按 key=value 解析；凭据 JSON 请用「令牌」页粘贴）
+        DriveKind::PikPak => (&["access_token"], &[]),
         _ => (&[], &[]),
     }
 }
@@ -1392,6 +1402,9 @@ fn cookie_howto(kind: DriveKind) -> &'static str {
         DriveKind::Feijipan => {
             "获取：浏览器登录 www.feijipan.com → F12 → Application → Local Storage → disk-pc-vuex → 取 common.appToken；也可在「令牌」页粘贴 appToken=... 或 appToken 原值。"
         }
+        DriveKind::PikPak => {
+            "获取：内置浏览器登录 mypikpak.com 后自动导入；手工方式：F12 → Application → Local Storage → https://mypikpak.com → 复制 credentials_YUMx5nI8ZU8Ap8pm 的整段 JSON（含 access_token/refresh_token/sub），在「令牌」页粘贴；或按 access_token=…; refresh_token=…; deviceid=… 格式粘贴。"
+        }
         _ => "该网盘暂不支持 Cookie 登录。",
     }
 }
@@ -1405,6 +1418,7 @@ fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Unicom => "https://pan.wo.cn/login",
         DriveKind::Yidong => "https://yun.139.com/w/#/",
         DriveKind::Feijipan => "https://www.feijipan.com/",
+        DriveKind::PikPak => "https://mypikpak.com/zh-CN",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -1416,6 +1430,7 @@ fn cookie_placeholder(kind: DriveKind) -> &'static str {
         DriveKind::Unicom => "WoCloud-Web-Token=...; （可整行粘贴 Cookie: ...；或改用「令牌」页粘贴 UUID/wocloudinfo）",
         DriveKind::Yidong => "authorization=Basic ...; ud_id=...; skey=...; （可整行粘贴 Cookie: ...）",
         DriveKind::Feijipan => "appToken=...; （或直接粘贴 appToken 原值；令牌页也可粘贴）",
+        DriveKind::PikPak => "access_token=eyJ...; refresh_token=os....; deviceid=wdi10....; （凭据 JSON 请用「令牌」页粘贴）",
         _ => "Cookie",
     }
 }
@@ -1515,6 +1530,11 @@ mod login_tests {
         assert!(c.missing.is_empty());
         let c = cookie_check(DriveKind::Feijipan, "foo=1; bar=2");
         assert_eq!(c.missing, vec!["appToken"]);
+        // PikPak：access_token 是必填项（OAuth Bearer）
+        let c = cookie_check(DriveKind::PikPak, "access_token=eyJfake; refresh_token=os.fake; deviceid=wdi10.57f5d3d4ec1944119dd4cc625b9dfe87xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+        assert!(c.missing.is_empty());
+        let c = cookie_check(DriveKind::PikPak, "deviceid=wdi10.57f5d3d4ec1944119dd4cc625b9dfe87xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+        assert_eq!(c.missing, vec!["access_token"]);
     }
 
     #[test]
@@ -2362,6 +2382,10 @@ fn browser_footer_hint(kind: DriveKind) -> &'static str {
         DriveKind::Feijipan => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页粘贴 appToken 手动导入。"
+        }
+        DriveKind::PikPak => {
+            "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
+             如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「令牌」页粘贴 credentials_YUMx5nI8ZU8Ap8pm 整段 JSON 或 access_token。"
         }
         _ => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\

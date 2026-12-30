@@ -322,6 +322,7 @@ impl Default for AppConfig {
                 DriveConfig::new("unicom", DriveKind::Unicom, "联通云盘"),
                 DriveConfig::new("yidong", DriveKind::Yidong, "移动云盘"),
                 DriveConfig::new("feijipan", DriveKind::Feijipan, "小飞机网盘"),
+                DriveConfig::new("pikpak", DriveKind::PikPak, "PikPak"),
                 DriveConfig::new("local", DriveKind::Local, "本机"),
                 DriveConfig::new("demo", DriveKind::Fake, "演示网盘"),
             ],

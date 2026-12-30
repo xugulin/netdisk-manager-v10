@@ -5374,6 +5374,7 @@ dependencies = [
  "wp-drive-baidu",
  "wp-drive-feijipan",
  "wp-drive-guangya",
+ "wp-drive-pikpak",
  "wp-drive-quark",
  "wp-drive-unicom",
  "wp-drive-xunlei",
@@ -5479,6 +5480,30 @@ dependencies = [
  "image",
  "md-5",
  "qrcode",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tokio",
+ "url",
+ "uuid",
+ "wp-core",
+ "wp-drive",
+ "wp-net",
+]
+
+[[package]]
+name = "wp-drive-pikpak"
+version = "1.0.9"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "hmac",
+ "md-5",
+ "percent-encoding",
+ "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
@@ -5603,6 +5628,7 @@ dependencies = [
  "wp-drive-baidu",
  "wp-drive-feijipan",
  "wp-drive-guangya",
+ "wp-drive-pikpak",
  "wp-drive-quark",
  "wp-drive-unicom",
  "wp-drive-xunlei",

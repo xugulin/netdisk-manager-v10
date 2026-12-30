@@ -115,6 +115,8 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Yidong => "https://yun.139.com/w/#/",
         // 小飞机网盘：打开官网，随后自动点右上角「登录」弹出登录框（账号密码 / App 扫码）。
         DriveKind::Feijipan => "https://www.feijipan.com/",
+        // PikPak：打开官网首页；点「登录/注册」后弹出登录框（手机/邮箱/第三方账号）。
+        DriveKind::PikPak => "https://mypikpak.com/zh-CN",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -147,6 +149,8 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         DriveKind::Yidong => &["authorization"],
         // 小飞机网盘主凭证：localStorage `disk-pc-vuex.common.appToken`（验收钩子用同名 Cookie 注入）
         DriveKind::Feijipan => &["appToken"],
+        // PikPak 登录态在 localStorage（credentials_YUMx5nI8ZU8Ap8pm），不靠 Cookie 判定就绪
+        DriveKind::PikPak => &[],
         _ => &[],
     }
 }
@@ -161,6 +165,11 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
         DriveKind::Unicom => d == "wo.cn" || d.ends_with(".wo.cn"),
         DriveKind::Yidong => d == "139.com" || d.ends_with(".139.com"),
         DriveKind::Feijipan => d == "feijipan.com" || d.ends_with(".feijipan.com"),
+        DriveKind::PikPak => {
+            ["mypikpak.com", "mypikpak.net", "pikpak.com"]
+                .iter()
+                .any(|root| d == *root || d.ends_with(&format!(".{root}")))
+        }
         _ => false,
     }
 }
@@ -2182,6 +2191,55 @@ fn poll_feijipan_credentials(ws_url: &str) -> std::result::Result<Option<String>
     Ok(Some(value.to_string()))
 }
 
+/// PikPak 网页登录态采集：凭据在 `localStorage["credentials_YUMx5nI8ZU8Ap8pm"]`
+/// （`{token_type, access_token, refresh_token, expires_in, sub, expires_at}`），
+/// 设备标识在 `localStorage["deviceid"]`（`wdi10.<32位hex>xxxx…`）。
+/// 用 CDP `Runtime.evaluate` 读取并返回 `{"credentials": {...}, "deviceid": "...", "cookies": "..."}`
+/// 交给适配器 `login_cookie` 解析（会按 `sub` 回填用户 ID、把设备 uuid 用于验证码签名）。
+///
+/// 就绪判定放在 JS 里做：`credentials` 能解析且含 `access_token` 或 `refresh_token`；
+/// 未就绪返回空串（Rust 侧视为 None，继续轮询）。
+fn poll_pikpak_credentials(ws_url: &str) -> std::result::Result<Option<String>, String> {
+    let mut s = ws_connect(ws_url)?;
+    let expr = r#"(function(){try{
+      var raw = '';
+      try { raw = localStorage.getItem('credentials_YUMx5nI8ZU8Ap8pm') || ''; } catch(e) { raw = ''; }
+      var obj = null;
+      try { obj = raw ? JSON.parse(raw) : null; } catch(e) { obj = null; }
+      if (!obj || typeof obj !== 'object') {
+        // 兼容被包了一层 JSON 字符串的情况
+        try { if (typeof obj === 'string') { obj = JSON.parse(obj); } } catch(e) { obj = null; }
+      }
+      if (!obj || !(obj.access_token || obj.refresh_token)) { return ''; }
+      var deviceid = '';
+      try { deviceid = localStorage.getItem('deviceid') || ''; } catch(e) { deviceid = ''; }
+      var cookies = '';
+      try { cookies = document.cookie || ''; } catch(e) { cookies = ''; }
+      return JSON.stringify({credentials: obj, deviceid: deviceid, cookies: cookies});
+    }catch(e){return '';}})()"#;
+    let result = cdp_call(
+        &mut s,
+        1,
+        "Runtime.evaluate",
+        json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
+    )?;
+    let value = result
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(value) else {
+        return Ok(None);
+    };
+    if !v.is_object() {
+        return Ok(None);
+    }
+    Ok(Some(value.to_string()))
+}
+
 /// 百度补偿导航策略：**只在登录已发生（有 BDUSS）但还缺 pan 域 STOKEN 时**导航，
 /// 且总次数有上限。登录前绝不能导航——会把用户正在填的短信/密码表单刷掉。
 fn should_nudge_pan(cookies: &[CdpCookie], nudges_done: u32) -> bool {
@@ -2358,6 +2416,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在小飞机网盘（www.feijipan.com）弹出的登录框里用手机号+密码或 App 扫码登录，成功后自动导入并回到本程序"
         )));
+    } else if matches!(kind, DriveKind::PikPak) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请点击页面右上角「登录/注册」并在窗口里完成 PikPak 登录（邮箱/手机/第三方账号均可），成功后自动导入并回到本程序"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -2438,6 +2500,8 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                     poll_yidong_credentials(&ws)
                 } else if matches!(kind, DriveKind::Feijipan) {
                     poll_feijipan_credentials(&ws)
+                } else if matches!(kind, DriveKind::PikPak) {
+                    poll_pikpak_credentials(&ws)
                 } else {
                     poll_cookies(&ws, kind)
                 };
@@ -2613,6 +2677,31 @@ mod tests {
             assert!(!cookie_domain_matches(DriveKind::Feijipan, d), "不应匹配 {d}");
         }
         assert_eq!(required_cookie_keys(DriveKind::Feijipan), &["appToken"]);
+    }
+
+    #[test]
+    fn pikpak_login_url_domain_and_cookie_keys() {
+        assert_eq!(login_url(DriveKind::PikPak), "https://mypikpak.com/zh-CN");
+        for d in [
+            "mypikpak.com",
+            ".mypikpak.com",
+            "user.mypikpak.com",
+            "api-drive.mypikpak.com",
+            "mypikpak.net",
+            "pikpak.com",
+        ] {
+            assert!(cookie_domain_matches(DriveKind::PikPak, d), "应匹配 {d}");
+        }
+        for d in [
+            "notmypikpak.com",
+            "mypikpak.com.evil.com",
+            "baidu.com",
+            "139.com",
+        ] {
+            assert!(!cookie_domain_matches(DriveKind::PikPak, d), "不应匹配 {d}");
+        }
+        // PikPak 登录态在 localStorage，不依赖 Cookie 判定就绪
+        assert!(required_cookie_keys(DriveKind::PikPak).is_empty());
     }
 
     #[test]
