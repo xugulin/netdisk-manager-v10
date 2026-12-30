@@ -3279,6 +3279,7 @@ mod tests {
             name: name.into(),
             value: value.into(),
             domain: domain.into(),
+            path: "/".into(),
         }
     }
 
@@ -3950,6 +3951,7 @@ mod tests {
             name: name.into(),
             value: value.into(),
             domain: domain.into(),
+            path: "/".into(),
         };
         // 登录前（没有 BDUSS）：绝不能导航
         assert!(!should_nudge_pan(&[], 0));
