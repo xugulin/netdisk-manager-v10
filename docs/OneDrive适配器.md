@@ -260,13 +260,25 @@ Graph/隐式令牌，`document.cookie` 含 `msal.cache.encryption`。程序 JS �
 | `GET /items/{id}/thumbnails` + 下载 | 200 `image/jpeg`（136×176） |
 | `POST …/oauth2/v2.0/token`（refresh） | 200：Graph 1464 / 隐式 1420 / 新 refresh；链式再刷新 200 |
 
-**E2E 测试**（`crates/wp-drive-onedrive/tests/real_account.rs`，`#[ignore]`）：见第 6 节运行方式；
-覆盖第 3 节表格中「E2E」项，全部断言通过。云端测试数据（`onedrive_e2e_*` 目录/文件/分享）
-与回收站条目均已清理，未触碰用户其它文件、未执行「清空回收站」。
+**E2E 测试**（`crates/wp-drive-onedrive/tests/real_account.rs`，`#[ignore]`）：
+`ONEDRIVE_LOGIN_FILE=/tmp/onedrive_login.json cargo test -p wp-drive-onedrive --test real_account -- --ignored --nocapture`
+→ **1 passed / 0 failed，76.67 s**，全部断言通过（登录 → 账号/容量 → 建目录 → 小/0 字节/5 MiB 上传 →
+逐字节下载 → 直链 → 改名 → 复制 → 移动 → 搜索 → 分享/取消 → 删除 → 回收站列表/恢复/彻底删除 →
+write_probe → 不支持项 → logout）。其中「搜『教程』」真实命中 3 条（另有新建条目索引延迟的提示）。
+云端测试数据（`onedrive_e2e_*`）已全部清理：跑完后根目录 24 项、无 `onedrive_e2e_*`/`.wp_probe_*`，
+回收站 0 项；未触碰用户其它文件、未执行「清空回收站」。
 
-**CLI 冒烟**：`login-cookie` → `account` → `ls`/`stat`/`mkdir`/`upload`/`download`/`link`/
-`rename`/`copy`/`move`/`search`/`share`/`share-list`/`share-cancel`/`rm`/`recycle-list`/
-`recycle-restore`/`recycle-delete`/`thumb`/`write-probe` 等，详见交付报告。
+**CLI 冒烟**（`wp-cli --drive onedrive`，`WP_DATA_DIR=/tmp/onedrive_cli_data`）：**全部通过**
+（`login-cookie` / `account` / `caps` / `ls` / `mkdir`（含嵌套）/ `upload` / `stat` / `link` /
+`download`（逐字节一致）/ `rename` / `cp` / `mv` / `search`（1 条命中）/ `thumb`（8 KB JPEG）/
+`share` / `shares` / `cancel-shares` / `rm` / `recycle-list` / `recycle-restore` /
+`recycle-delete` / `write-probe` / `categories`·`records`·`share-info` → `Unsupported` /
+`logout` 后 `account` 失败）。之后根目录/回收站均无 `onedrive_cli_smoke_*` 残留。
+
+**其它检查**：`cargo test -p wp-core` → 25 passed；`cargo test -p wp-drive-onedrive --lib` →
+**74 passed**；`cargo build -p wp-cli` EXIT 0；`cargo check -p wp-gui` 见交付报告（按 lead 安排
+不跑 `cargo test -p wp-gui` 全量，合并后在干净 target 统一跑）。
+
 
 ---
 
@@ -317,8 +329,8 @@ export WP_DATA_DIR=/tmp/onedrive_cli_data
 cargo run -p wp-cli -- --drive onedrive login-cookie @/tmp/onedrive_login.json
 cargo run -p wp-cli -- --drive onedrive account
 cargo run -p wp-cli -- --drive onedrive ls /
-#   … mkdir / upload / download / link / rename / copy / move / search /
-#       share / share-list / share-cancel / rm / recycle-list / recycle-restore /
+#   … mkdir / upload / download / link / rename / cp / mv / search /
+#       share / shares / cancel-shares / rm / recycle-list / recycle-restore /
 #       recycle-delete / thumb / write-probe
 
 # 4) 工作区检查
