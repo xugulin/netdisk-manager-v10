@@ -113,6 +113,8 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Unicom => "https://pan.wo.cn/login",
         // 移动云盘：打开 web 首页；未登录时页面自动展示短信登录框。
         DriveKind::Yidong => "https://yun.139.com/w/#/",
+        // 天翼云盘：直接打开 web 登录页（短信/扫码/密码由真实网页处理）。
+        DriveKind::Tianyi => "https://cloud.189.cn/web/login.html",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -143,6 +145,8 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         DriveKind::Unicom => &["WoCloud-Web-Token"],
         // 移动云盘主凭证：cookie `authorization`（Basic base64("pc:手机号:auth_token")，非 HttpOnly）
         DriveKind::Yidong => &["authorization"],
+        // 天翼云盘主凭证：cookie `COOKIE_LOGIN_USER`（HttpOnly，由 CDP Network.getAllCookies 读取）
+        DriveKind::Tianyi => &["COOKIE_LOGIN_USER"],
         _ => &[],
     }
 }
@@ -156,6 +160,10 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
         DriveKind::Xunlei => d == "xunlei.com" || d.ends_with(".xunlei.com"),
         DriveKind::Unicom => d == "wo.cn" || d.ends_with(".wo.cn"),
         DriveKind::Yidong => d == "139.com" || d.ends_with(".139.com"),
+        // 只认 cloud.189.cn / 189.cn 父域；登录 SSO 域（.e.189.cn）的 Cookie 不带进业务请求。
+        DriveKind::Tianyi => {
+            d == "cloud.189.cn" || d.ends_with(".cloud.189.cn") || d == "189.cn" || d == ".189.cn"
+        }
         _ => false,
     }
 }
@@ -322,6 +330,8 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         DriveKind::Unicom => "pan.wo.cn",
         // 移动云盘：登录态 Cookie 在 yun.139.com 域下
         DriveKind::Yidong => "yun.139.com",
+        // 天翼云盘：登录态 Cookie 在 cloud.189.cn 域下
+        DriveKind::Tianyi => "cloud.189.cn",
         _ => ".localhost",
     };
     for (i, key) in required_cookie_keys(kind).iter().enumerate() {
@@ -330,6 +340,8 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
             "11111111-2222-4333-8444-555555555555".to_string()
         } else if kind == DriveKind::Yidong {
             "Basic cGM6MTM4MDAwMDEyMzQ6ZmFrZS10b2tlbnwxfFJDU3wwfHNpZw==".to_string()
+        } else if kind == DriveKind::Tianyi {
+            "wp_acceptance_cookie_login_user".to_string()
         } else {
             format!("wp_acceptance_{key}")
         };
@@ -2125,6 +2137,13 @@ fn poll_yidong_credentials(ws_url: &str) -> std::result::Result<Option<String>, 
 
 /// 百度补偿导航策略：**只在登录已发生（有 BDUSS）但还缺 pan 域 STOKEN 时**导航，
 /// 且总次数有上限。登录前绝不能导航——会把用户正在填的短信/密码表单刷掉。
+/// 天翼云盘网页登录态采集：`COOKIE_LOGIN_USER` / `JSESSIONID` 都是 **HttpOnly**，
+/// `document.cookie` 读不到，因此走 `Network.getAllCookies`（与 `poll_cookies` 同一路径）；
+/// 这里显式包一层，便于日志与后续扩展。
+fn poll_tianyi_credentials(ws_url: &str) -> std::result::Result<Option<String>, String> {
+    poll_cookies(ws_url, DriveKind::Tianyi)
+}
+
 fn should_nudge_pan(cookies: &[CdpCookie], nudges_done: u32) -> bool {
     if nudges_done >= 5 {
         return false;
@@ -2295,6 +2314,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请使用手机短信登录移动云盘（yun.139.com），成功后自动导入并回到本程序"
         )));
+    } else if matches!(kind, DriveKind::Tianyi) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请在天翼云盘登录页（cloud.189.cn）完成登录（短信/扫码/密码均可），成功后自动导入并回到本程序"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -2373,6 +2396,8 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                     poll_unicom_credentials(&ws)
                 } else if matches!(kind, DriveKind::Yidong) {
                     poll_yidong_credentials(&ws)
+                } else if matches!(kind, DriveKind::Tianyi) {
+                    poll_tianyi_credentials(&ws)
                 } else {
                     poll_cookies(&ws, kind)
                 };
@@ -2536,6 +2561,21 @@ mod tests {
             assert!(!cookie_domain_matches(DriveKind::Yidong, d), "不应匹配 {d}");
         }
         assert_eq!(required_cookie_keys(DriveKind::Yidong), &["authorization"]);
+    }
+
+    #[test]
+    fn tianyi_login_url_domain_and_cookie_keys() {
+        assert_eq!(
+            login_url(DriveKind::Tianyi),
+            "https://cloud.189.cn/web/login.html"
+        );
+        for d in ["189.cn", ".189.cn", "cloud.189.cn", ".cloud.189.cn"] {
+            assert!(cookie_domain_matches(DriveKind::Tianyi, d), "应匹配 {d}");
+        }
+        for d in ["not189.cn", "189.cn.evil.com", ".e.189.cn", "open.e.189.cn", "139.com", "baidu.com"] {
+            assert!(!cookie_domain_matches(DriveKind::Tianyi, d), "不应匹配 {d}");
+        }
+        assert_eq!(required_cookie_keys(DriveKind::Tianyi), &["COOKIE_LOGIN_USER"]);
     }
 
     #[test]
