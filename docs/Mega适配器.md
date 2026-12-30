@@ -268,6 +268,16 @@ crates/wp-drive-mega/
 
 E2E 结束已复核云端：根目录与回收站无任何 `mega_e2e_*` / `.wp_probe` 残留（只留下账号原有 6 个目录与 1 个 PDF）。
 
+11. **其它检查（2026-12-31 本机实测）**：
+    - `cargo test -p wp-drive-mega --lib`：**52 passed / 0 failed**（离线，无网络依赖）；
+    - `cargo test -p wp-drive-mega`（含非 ignore 的 `pattern_is_deterministic`）：通过；
+    - `cargo test -p wp-core`：**25 passed / 0 failed**；
+    - `cargo test -p wp-gui`：**96 passed / 0 failed / 1 ignored**（含新增的 `mega_login_url_domain_and_cookie_keys` 等）；
+    - `cargo build -p wp-cli`、`cargo check -p wp-gui`、`cargo check --workspace`：全部通过；
+    - CLI 冒烟（`wp-cli --drive mega`）：22 条命令 exit=0，`link` 按预期返回「不支持：端到端加密…」（exit=1），
+      `download` 与上传文件 `cmp` 逐字节一致；随后 `logout` 只清本地。
+    - 证据（脱敏）：`网盘管理_V10_wt/_archive/mega/`（E2E/CLI/单测/构建日志 + 合成测试向量）。
+
 **真机 vs 仅静态/单测**：
 
 | 项 | 证据 |
@@ -333,9 +343,9 @@ cargo run -p wp-cli -- --drive mega search mega_e2e
 # 说明：link 命令会返回「不支持：Mega 为端到端加密…」（见 §10.2）
 
 # 4) 工作区检查（本机外置盘 IO 拥挤时，target 放到 NVMe，如 /home/xgl/.cache/mega-target）
-cargo test -p wp-core
-cargo check -p wp-gui
-cargo check --workspace
+cargo test -p wp-core       # 25 passed
+cargo test -p wp-gui        # 96 passed / 0 failed / 1 ignored（含本适配器新增的 dialogs/browser_login 测试）
+cargo check --workspace     # 通过
 ```
 
 **抓包/逆向资料**（临时目录，不进仓库）：`/home/xgl/mega_work/`（`cap/` 登录响应、`ref/` 网页端 bundle、`probe.py`/`flow.py` 真机探针脚本）。
