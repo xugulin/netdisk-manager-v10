@@ -113,6 +113,8 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Unicom => "https://pan.wo.cn/login",
         // 移动云盘：打开 web 首页；未登录时页面自动展示短信登录框。
         DriveKind::Yidong => "https://yun.139.com/w/#/",
+        // UC 网盘：打开登录页（CAS：UC 账号密码 / 手机号 / 微信扫码），登录后跳 /list。
+        DriveKind::Uc => "https://drive.uc.cn/",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -143,6 +145,8 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         DriveKind::Unicom => &["WoCloud-Web-Token"],
         // 移动云盘主凭证：cookie `authorization`（Basic base64("pc:手机号:auth_token")，非 HttpOnly）
         DriveKind::Yidong => &["authorization"],
+        // UC 网盘：__puus 是会话凭证（非 HttpOnly）；__kps/__uid 用于确认登录态完整
+        DriveKind::Uc => &["__puus", "__kps", "__uid"],
         _ => &[],
     }
 }
@@ -156,6 +160,7 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
         DriveKind::Xunlei => d == "xunlei.com" || d.ends_with(".xunlei.com"),
         DriveKind::Unicom => d == "wo.cn" || d.ends_with(".wo.cn"),
         DriveKind::Yidong => d == "139.com" || d.ends_with(".139.com"),
+        DriveKind::Uc => d == "uc.cn" || d.ends_with(".uc.cn"),
         _ => false,
     }
 }
@@ -322,6 +327,8 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         DriveKind::Unicom => "pan.wo.cn",
         // 移动云盘：登录态 Cookie 在 yun.139.com 域下
         DriveKind::Yidong => "yun.139.com",
+        // UC 网盘：__puus/__kps/__uid 在 .uc.cn 域下（drive.uc.cn 可读）
+        DriveKind::Uc => ".uc.cn",
         _ => ".localhost",
     };
     for (i, key) in required_cookie_keys(kind).iter().enumerate() {
@@ -2295,6 +2302,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请使用手机短信登录移动云盘（yun.139.com），成功后自动导入并回到本程序"
         )));
+    } else if matches!(kind, DriveKind::Uc) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请在窗口内完成 UC 网盘登录（手机号/密码/微信扫码，按页面提示过滑块/验证码），成功后自动导入并回到本程序"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -2536,6 +2547,21 @@ mod tests {
             assert!(!cookie_domain_matches(DriveKind::Yidong, d), "不应匹配 {d}");
         }
         assert_eq!(required_cookie_keys(DriveKind::Yidong), &["authorization"]);
+    }
+
+    #[test]
+    fn uc_login_url_domain_and_cookie_keys() {
+        assert_eq!(login_url(DriveKind::Uc), "https://drive.uc.cn/");
+        for d in ["uc.cn", ".uc.cn", "drive.uc.cn", ".drive.uc.cn", "pc-api.uc.cn", "api.open.uc.cn"] {
+            assert!(cookie_domain_matches(DriveKind::Uc, d), "应匹配 {d}");
+        }
+        for d in ["notuc.cn", "uc.cn.evil.com", "quark.cn", "baidu.com", "139.com"] {
+            assert!(!cookie_domain_matches(DriveKind::Uc, d), "不应匹配 {d}");
+        }
+        assert_eq!(
+            required_cookie_keys(DriveKind::Uc),
+            &["__puus", "__kps", "__uid"]
+        );
     }
 
     #[test]

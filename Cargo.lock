@@ -5374,6 +5374,7 @@ dependencies = [
  "wp-drive-baidu",
  "wp-drive-guangya",
  "wp-drive-quark",
+ "wp-drive-uc",
  "wp-drive-unicom",
  "wp-drive-xunlei",
  "wp-drive-yidong",
@@ -5489,6 +5490,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "wp-drive-uc"
+version = "1.0.9"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "image",
+ "md-5",
+ "qrcode",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tokio",
+ "url",
+ "uuid",
+ "wp-core",
+ "wp-drive",
+ "wp-net",
+]
+
+[[package]]
 name = "wp-drive-unicom"
 version = "1.0.9"
 dependencies = [
@@ -5578,6 +5601,7 @@ dependencies = [
  "wp-drive-baidu",
  "wp-drive-guangya",
  "wp-drive-quark",
+ "wp-drive-uc",
  "wp-drive-unicom",
  "wp-drive-xunlei",
  "wp-drive-yidong",
