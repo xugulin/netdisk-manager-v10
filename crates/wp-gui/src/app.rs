@@ -1384,6 +1384,7 @@ impl App {
             DriveKind::Xunlei => wp_drive_xunlei::create(init),
             DriveKind::Unicom => wp_drive_unicom::create(init),
             DriveKind::Yidong => wp_drive_yidong::create(init),
+            DriveKind::Ctfile => wp_drive_ctfile::create(init),
             DriveKind::Local => wp_drive::local::create(init),
             DriveKind::Fake => wp_drive::fake::create(init),
         };
@@ -2734,7 +2735,7 @@ impl App {
                         // 联通 / 移动云盘没有扫码接口：缺内核时不能切到扫码，改切 Cookie 手动入口。
                         let is_unicom = self
                             .slot_by_id(&drive)
-                            .map(|s| matches!(s.cfg.kind, DriveKind::Unicom | DriveKind::Yidong))
+                            .map(|s| matches!(s.cfg.kind, DriveKind::Unicom | DriveKind::Yidong | DriveKind::Ctfile))
                             .unwrap_or(false);
                         if let Some(Dialog::Login(login)) = self.dialog.as_mut() {
                             if login.drive == drive {
@@ -3939,7 +3940,7 @@ impl App {
             let kind_key = slot.cfg.kind.slug().to_string();
             let preferred_raw = self.login_tabs.get(&kind_key).copied();
             let is_xunlei = slot.cfg.kind == DriveKind::Xunlei;
-            let is_unicom = matches!(slot.cfg.kind, DriveKind::Unicom | DriveKind::Yidong);
+            let is_unicom = matches!(slot.cfg.kind, DriveKind::Unicom | DriveKind::Yidong | DriveKind::Ctfile);
             // 旧版迅雷登录方式（Qr/Password/Sms）统一映射到新版「迅雷」分类。
             let preferred = match preferred_raw {
                 Some(LoginTab::Qr) | Some(LoginTab::Password) | Some(LoginTab::Sms)

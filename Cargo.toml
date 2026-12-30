@@ -10,6 +10,7 @@ members = [
     "crates/wp-drive-xunlei",
     "crates/wp-drive-unicom",
     "crates/wp-drive-yidong",
+    "crates/wp-drive-ctfile",
     "crates/wp-transfer",
     "crates/wp-media",
     "crates/wp-media-mpv",
@@ -39,6 +40,7 @@ wp-drive-guangya = { path = "crates/wp-drive-guangya" }
 wp-drive-xunlei = { path = "crates/wp-drive-xunlei" }
 wp-drive-unicom = { path = "crates/wp-drive-unicom" }
 wp-drive-yidong = { path = "crates/wp-drive-yidong" }
+wp-drive-ctfile = { path = "crates/wp-drive-ctfile" }
 wp-transfer = { path = "crates/wp-transfer" }
 wp-media = { path = "crates/wp-media" }
 wp-media-mpv = { path = "crates/wp-media-mpv" }

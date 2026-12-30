@@ -113,6 +113,8 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Unicom => "https://pan.wo.cn/login",
         // 移动云盘：打开 web 首页；未登录时页面自动展示短信登录框。
         DriveKind::Yidong => "https://yun.139.com/w/#/",
+        // 城通网盘：打开登录页；登录成功后网页会跳转 drive.ctfile.com（网盘）。
+        DriveKind::Ctfile => "https://www.ctfile.com/login",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -143,6 +145,8 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         DriveKind::Unicom => &["WoCloud-Web-Token"],
         // 移动云盘主凭证：cookie `authorization`（Basic base64("pc:手机号:auth_token")，非 HttpOnly）
         DriveKind::Yidong => &["authorization"],
+        // 城通网盘主凭证：cookie `ctfile_session`（HttpOnly，64 位 hex 刷新令牌；需 CDP getAllCookies 读取）
+        DriveKind::Ctfile => &["ctfile_session"],
         _ => &[],
     }
 }
@@ -156,6 +160,7 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
         DriveKind::Xunlei => d == "xunlei.com" || d.ends_with(".xunlei.com"),
         DriveKind::Unicom => d == "wo.cn" || d.ends_with(".wo.cn"),
         DriveKind::Yidong => d == "139.com" || d.ends_with(".139.com"),
+        DriveKind::Ctfile => d == "ctfile.com" || d.ends_with(".ctfile.com"),
         _ => false,
     }
 }
@@ -322,6 +327,8 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         DriveKind::Unicom => "pan.wo.cn",
         // 移动云盘：登录态 Cookie 在 yun.139.com 域下
         DriveKind::Yidong => "yun.139.com",
+        // 城通网盘：登录态 Cookie 在 .ctfile.com 域下（drive/api 子域共用）
+        DriveKind::Ctfile => ".ctfile.com",
         _ => ".localhost",
     };
     for (i, key) in required_cookie_keys(kind).iter().enumerate() {
@@ -330,6 +337,9 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
             "11111111-2222-4333-8444-555555555555".to_string()
         } else if kind == DriveKind::Yidong {
             "Basic cGM6MTM4MDAwMDEyMzQ6ZmFrZS10b2tlbnwxfFJDU3wwfHNpZw==".to_string()
+        } else if kind == DriveKind::Ctfile {
+            // 验收注入：非空即可触发就绪判定；真实登录后为 64 位 hex
+            "wp_acceptance_ctfile_session".to_string()
         } else {
             format!("wp_acceptance_{key}")
         };
@@ -2295,6 +2305,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请使用手机短信登录移动云盘（yun.139.com），成功后自动导入并回到本程序"
         )));
+    } else if matches!(kind, DriveKind::Ctfile) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请在窗口里登录城通网盘（www.ctfile.com/login，邮箱/手机号/扫码均可），成功后自动导入并回到本程序"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -2371,8 +2385,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                     poll_xunlei_credentials(&ws)
                 } else if matches!(kind, DriveKind::Unicom) {
                     poll_unicom_credentials(&ws)
-                } else if matches!(kind, DriveKind::Yidong) {
+        } else if matches!(kind, DriveKind::Yidong) {
                     poll_yidong_credentials(&ws)
+                } else if matches!(kind, DriveKind::Ctfile) {
+                    poll_cookies(&ws, kind)
                 } else {
                     poll_cookies(&ws, kind)
                 };
@@ -2536,6 +2552,25 @@ mod tests {
             assert!(!cookie_domain_matches(DriveKind::Yidong, d), "不应匹配 {d}");
         }
         assert_eq!(required_cookie_keys(DriveKind::Yidong), &["authorization"]);
+    }
+
+    #[test]
+    fn ctfile_login_url_domain_and_cookie_keys() {
+        assert_eq!(login_url(DriveKind::Ctfile), "https://www.ctfile.com/login");
+        for d in [
+            "ctfile.com",
+            ".ctfile.com",
+            "www.ctfile.com",
+            "drive.ctfile.com",
+            "api.ctfile.com",
+            ".api.ctfile.com",
+        ] {
+            assert!(cookie_domain_matches(DriveKind::Ctfile, d), "应匹配 {d}");
+        }
+        for d in ["notctfile.com", "ctfile.com.evil.com", "139.com", "baidu.com"] {
+            assert!(!cookie_domain_matches(DriveKind::Ctfile, d), "不应匹配 {d}");
+        }
+        assert_eq!(required_cookie_keys(DriveKind::Ctfile), &["ctfile_session"]);
     }
 
     #[test]
