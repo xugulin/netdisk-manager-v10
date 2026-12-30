@@ -1384,6 +1384,7 @@ impl App {
             DriveKind::Xunlei => wp_drive_xunlei::create(init),
             DriveKind::Unicom => wp_drive_unicom::create(init),
             DriveKind::Yidong => wp_drive_yidong::create(init),
+            DriveKind::Feijipan => wp_drive_feijipan::create(init),
             DriveKind::Local => wp_drive::local::create(init),
             DriveKind::Fake => wp_drive::fake::create(init),
         };

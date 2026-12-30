@@ -5372,6 +5372,7 @@ dependencies = [
  "wp-core",
  "wp-drive",
  "wp-drive-baidu",
+ "wp-drive-feijipan",
  "wp-drive-guangya",
  "wp-drive-quark",
  "wp-drive-unicom",
@@ -5439,6 +5440,30 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "wp-core",
+ "wp-drive",
+ "wp-net",
+]
+
+[[package]]
+name = "wp-drive-feijipan"
+version = "1.0.9"
+dependencies = [
+ "aes",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "hmac",
+ "md-5",
+ "percent-encoding",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tokio",
+ "url",
  "wp-core",
  "wp-drive",
  "wp-net",
@@ -5576,6 +5601,7 @@ dependencies = [
  "wp-danmaku",
  "wp-drive",
  "wp-drive-baidu",
+ "wp-drive-feijipan",
  "wp-drive-guangya",
  "wp-drive-quark",
  "wp-drive-unicom",
