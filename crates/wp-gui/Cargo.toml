@@ -31,6 +31,7 @@ wp-drive-gdrive.workspace = true
 wp-drive-pan123.workspace = true
 wp-drive-weiyun.workspace = true
 wp-drive-ctfile.workspace = true
+wp-drive-mega.workspace = true
 wp-transfer.workspace = true
 wp-media.workspace = true
 wp-media-mpv.workspace = true

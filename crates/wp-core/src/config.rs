@@ -327,6 +327,7 @@ impl Default for AppConfig {
                 DriveConfig::new("pan123", DriveKind::Pan123, "123云盘"),
                 DriveConfig::new("weiyun", DriveKind::Weiyun, "腾讯微云"),
                 DriveConfig::new("ctfile", DriveKind::Ctfile, "城通网盘"),
+                DriveConfig::new("mega", DriveKind::Mega, "Mega"),
                 DriveConfig::new("local", DriveKind::Local, "本机"),
                 DriveConfig::new("demo", DriveKind::Fake, "演示网盘"),
             ],

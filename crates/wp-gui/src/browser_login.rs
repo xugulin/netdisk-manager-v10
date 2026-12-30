@@ -128,6 +128,8 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Weiyun => "https://www.weiyun.com/",
         // 城通网盘：打开登录页；登录成功后网页会跳转 drive.ctfile.com（网盘）。
         DriveKind::Ctfile => "https://www.ctfile.com/login",
+        // Mega：直接打开登录页；登录成功后读 localStorage 的 sid + k。
+        DriveKind::Mega => "https://mega.nz/login",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -171,6 +173,8 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         DriveKind::Weiyun => &["wyctoken"],
         // 城通网盘主凭证：cookie `ctfile_session`（HttpOnly，64 位 hex 刷新令牌；需 CDP getAllCookies 读取）
         DriveKind::Ctfile => &["ctfile_session"],
+        // Mega：主凭证在 localStorage（sid + 主密钥 k）；缺 k 无法解密文件树
+        DriveKind::Mega => &["sid", "k"],
         _ => &[],
     }
 }
@@ -202,6 +206,14 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
         // 腾讯微云：登录 Cookie 在 .weiyun.com（www.weiyun.com / user.weiyun.com 等子域）
         DriveKind::Weiyun => d == "weiyun.com" || d.ends_with(".weiyun.com"),
         DriveKind::Ctfile => d == "ctfile.com" || d.ends_with(".ctfile.com"),
+        DriveKind::Mega => {
+            d == "mega.nz"
+                || d.ends_with(".mega.nz")
+                || d == "mega.co.nz"
+                || d.ends_with(".mega.co.nz")
+                || d == "mega.io"
+                || d.ends_with(".mega.io")
+        }
         _ => false,
     }
 }
@@ -378,6 +390,8 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         DriveKind::Weiyun => ".weiyun.com",
         // 城通网盘：登录态 Cookie 在 .ctfile.com 域下（drive/api 子域共用）
         DriveKind::Ctfile => ".ctfile.com",
+        // Mega：验收注入到 mega.nz（真实登录态在 localStorage，见 poll_mega_credentials 的 cookie 兜底）
+        DriveKind::Mega => "mega.nz",
         _ => ".localhost",
     };
     for (i, key) in required_cookie_keys(kind).iter().enumerate() {
@@ -392,6 +406,12 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         } else if kind == DriveKind::Ctfile {
             // 验收注入：非空即可触发就绪判定；真实登录后为 64 位 hex
             "wp_acceptance_ctfile_session".to_string()
+        } else if kind == DriveKind::Mega {
+            if key == "k" {
+                "[622716376,130820692,508101949,2023121732]".to_string()
+            } else {
+                "fake-sid-0123456789abcdefghijklmnopqrstuvwxyz".to_string()
+            }
         } else {
             format!("wp_acceptance_{key}")
         };
@@ -2491,6 +2511,73 @@ fn poll_weiyun_credentials(ws_url: &str) -> std::result::Result<Option<String>, 
     ))
 }
 
+/// Mega 网页登录态采集：登录成功后 `localStorage` 持有
+/// `sid`（会话 id）、`k`（账户主密钥，4 个 u32 的 JSON 文本）、`handle`（用户 handle）。
+/// 业务接口用 sid，文件树用 k 解密——两者缺一不可。
+///
+/// 就绪判定：`sid` 长度 ≥ 20 且 `k` 非空；未就绪返回空串继续轮询。
+/// 兜底：若 localStorage 不可用（如验收模式注入 Cookie），尝试同名 Cookie。
+fn poll_mega_credentials(ws_url: &str) -> std::result::Result<Option<String>, String> {
+    let mut s = ws_connect(ws_url)?;
+    let expr = r#"(function(){try{
+      var sid = '', k = '', handle = '';
+      try {
+        sid = localStorage.getItem('sid') || '';
+        k = localStorage.getItem('k') || '';
+        handle = localStorage.getItem('handle') || '';
+      } catch (e) {}
+      if (!sid || !k) {
+        try {
+          var c = document.cookie || '';
+          function gc(n) {
+            var m = c.match(new RegExp('(?:^|;\\s*)' + n + '=([^;]*)'));
+            return m ? decodeURIComponent(m[1]) : '';
+          }
+          if (!sid) { sid = gc('sid'); }
+          if (!k) { k = gc('k'); }
+          if (!handle) { handle = gc('handle'); }
+        } catch (e) {}
+      }
+      sid = String(sid || '').trim();
+      k = String(k || '').trim();
+      handle = String(handle || '').trim();
+      if (sid.length < 20 || !k) { return ''; }
+      return JSON.stringify({sid: sid, k: k, handle: handle});
+    }catch(e){return '';}})()"#;
+    let result = cdp_call(
+        &mut s,
+        1,
+        "Runtime.evaluate",
+        json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
+    )?;
+    let value = result
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(value) else {
+        return Ok(None);
+    };
+    if !mega_session_ready(&v) {
+        return Ok(None);
+    }
+    Ok(Some(value.to_string()))
+}
+
+/// Mega 采集结果就绪判断（纯函数，便于单测）：sid 足够长且 k 非空。
+fn mega_session_ready(v: &Value) -> bool {
+    let sid = v.get("sid").and_then(Value::as_str).unwrap_or("").trim();
+    let k = match v.get("k") {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Array(_)) => "array".to_string(),
+        _ => String::new(),
+    };
+    sid.len() >= 20 && !k.is_empty()
+}
+
 /// 百度补偿导航策略：**只在登录已发生（有 BDUSS）但还缺 pan 域 STOKEN 时**导航，
 /// 且总次数有上限。登录前绝不能导航——会把用户正在填的短信/密码表单刷掉。
 fn should_nudge_pan(cookies: &[CdpCookie], nudges_done: u32) -> bool {
@@ -2687,6 +2774,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在窗口里登录城通网盘（www.ctfile.com/login，邮箱/手机号/扫码均可），成功后自动导入并回到本程序"
         )));
+    } else if matches!(kind, DriveKind::Mega) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请在窗口内登录 Mega（mega.nz/login，邮箱+密码/通行密钥/两步验证均可），成功后自动导入会话（sid + 主密钥）并回到本程序"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -2777,6 +2868,8 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                     poll_weiyun_credentials(&ws)
                 } else if matches!(kind, DriveKind::Ctfile) {
                     poll_cookies(&ws, kind)
+                } else if matches!(kind, DriveKind::Mega) {
+                    poll_mega_credentials(&ws)
                 } else {
                     poll_cookies(&ws, kind)
                 };
@@ -3043,6 +3136,28 @@ mod tests {
             assert!(!cookie_domain_matches(DriveKind::Ctfile, d), "不应匹配 {d}");
         }
         assert_eq!(required_cookie_keys(DriveKind::Ctfile), &["ctfile_session"]);
+    }
+
+    #[test]
+    fn mega_login_url_domain_and_cookie_keys() {
+        assert_eq!(login_url(DriveKind::Mega), "https://mega.nz/login");
+        for d in ["mega.nz", ".mega.nz", "g.api.mega.co.nz", "userstorage.mega.co.nz", "mega.io"] {
+            assert!(cookie_domain_matches(DriveKind::Mega, d), "应匹配 {d}");
+        }
+        for d in ["notmega.nz", "mega.nz.evil.com", "mega.co", "139.com"] {
+            assert!(!cookie_domain_matches(DriveKind::Mega, d), "不应匹配 {d}");
+        }
+        assert_eq!(required_cookie_keys(DriveKind::Mega), &["sid", "k"]);
+        // 就绪判定：sid 太短或 k 缺失都视为未就绪
+        assert!(mega_session_ready(&json!({
+            "sid": "fake-sid-0123456789abcdefghijklmnopqrstuvwxyz",
+            "k": "[1,2,3,4]"
+        })));
+        assert!(!mega_session_ready(&json!({"sid": "short", "k": "[1,2,3,4]"})));
+        assert!(!mega_session_ready(&json!({
+            "sid": "fake-sid-0123456789abcdefghijklmnopqrstuvwxyz"
+        })));
+        assert!(!mega_session_ready(&json!({"sid": "", "k": ""})));
     }
 
     #[test]

@@ -33,6 +33,8 @@ pub enum DriveKind {
     Weiyun,
     /// 城通网盘（ctfile.com，drive.ctfile.com 网页登录态）
     Ctfile,
+    /// Mega（mega.nz，客户端端到端加密，网页登录态 sid + 主密钥）
+    Mega,
     /// 本机文件系统（用于「本机」浏览 / 跨盘对照 / 无账号演练）
     Local,
     /// 假网盘：内存样例数据，演示与测试用
@@ -40,7 +42,7 @@ pub enum DriveKind {
 }
 
 impl DriveKind {
-    pub const ALL: [DriveKind; 14] = [
+    pub const ALL: [DriveKind; 15] = [
         DriveKind::Baidu,
         DriveKind::Quark,
         DriveKind::Guangya,
@@ -53,6 +55,7 @@ impl DriveKind {
         DriveKind::Pan123,
         DriveKind::Weiyun,
         DriveKind::Ctfile,
+        DriveKind::Mega,
         DriveKind::Local,
         DriveKind::Fake,
     ];
@@ -72,6 +75,7 @@ impl DriveKind {
             DriveKind::Pan123 => "pan123",
             DriveKind::Weiyun => "weiyun",
             DriveKind::Ctfile => "ctfile",
+            DriveKind::Mega => "mega",
             DriveKind::Local => "local",
             DriveKind::Fake => "fake",
         }
@@ -91,6 +95,7 @@ impl DriveKind {
             DriveKind::Pan123 => "123云盘",
             DriveKind::Weiyun => "腾讯微云",
             DriveKind::Ctfile => "城通网盘",
+            DriveKind::Mega => "Mega",
             DriveKind::Local => "本机",
             DriveKind::Fake => "演示网盘",
         }
@@ -111,6 +116,7 @@ impl DriveKind {
             DriveKind::Pan123 => "1",
             DriveKind::Weiyun => "W",
             DriveKind::Ctfile => "H",
+            DriveKind::Mega => "K",
             DriveKind::Local => "L",
             DriveKind::Fake => "D",
         }
@@ -131,6 +137,7 @@ impl DriveKind {
             DriveKind::Pan123 => [46, 124, 246],
             DriveKind::Weiyun => [0, 162, 255],
             DriveKind::Ctfile => [0, 153, 102],
+            DriveKind::Mega => [217, 39, 61],
             DriveKind::Local => [110, 120, 135],
             DriveKind::Fake => [180, 140, 60],
         }

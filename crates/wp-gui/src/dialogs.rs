@@ -62,6 +62,7 @@ fn drive_kind_desc(kind: DriveKind) -> &'static str {
         DriveKind::Pan123 => "内置浏览器登录（扫码/短信/密码均可，自动导入 localStorage 登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Weiyun => "微信 / QQ 扫码登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
         DriveKind::Ctfile => "邮箱/手机号/扫码登录（内置浏览器，自动导入登录态）+ Cookie / 令牌；可多实例",
+        DriveKind::Mega => "网页登录（内置浏览器，自动导入 sid + 主密钥）+ 会话 JSON / 邮箱:密码；可多实例",
         DriveKind::Local => "浏览与传输本机文件；单实例（已有则直接切换）",
         DriveKind::Fake => "内存演示数据、无需登录；用于界面与传输演练",
     }
@@ -1137,6 +1138,11 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                          也可粘贴浏览器登录回传 JSON。\n\
                          可用内置浏览器完成网页登录后自动导入，无需手工复制。"
                     }
+                    DriveKind::Mega => {
+                        "Mega 令牌登录：粘贴内置浏览器回传的会话 JSON（含 sid 与主密钥 k），\
+                         或 `sid=...; k=[...]; handle=...`；也支持 `邮箱:密码`（旧/新账户 v1/v2 口令登录，\
+                         开启两步验证的账号请用内置浏览器）。可用内置浏览器登录后自动导入，无需手工复制。"
+                    }
                     _ => {
                         "光鸭令牌登录：可粘贴 access token，也可粘贴登录接口返回的 JSON（含 access_token/refresh_token）。"
                     }
@@ -1416,6 +1422,8 @@ fn cookie_required(kind: DriveKind) -> (&'static [&'static str], &'static [&'sta
         DriveKind::Weiyun => (&["wyctoken"], &[]),
         // 城通：ctfile_session（HttpOnly，刷新令牌）是唯一必需凭证；ct_uid 等由浏览器一并带回
         DriveKind::Ctfile => (&["ctfile_session"], &[]),
+        // Mega 没有鉴权 Cookie：会话凭证是 localStorage 里的 sid + 主密钥 k
+        DriveKind::Mega => (&["sid", "k"], &[]),
         _ => (&[], &[]),
     }
 }
@@ -1452,6 +1460,9 @@ fn cookie_howto(kind: DriveKind) -> &'static str {
         DriveKind::Ctfile => {
             "获取：浏览器登录 www.ctfile.com/login（登录后进入 drive.ctfile.com）→ F12 → Application → Cookies → 复制 ctfile_session（HttpOnly，64 位 hex）与 ct_uid 等整段 Cookie；也可在「令牌」页粘贴 ctfile_session 或整段 Cookie。"
         }
+        DriveKind::Mega => {
+            "获取：用「内置浏览器」登录 mega.nz 会自动导入；手工导入请粘贴会话 JSON（sid + k，见「令牌」页说明）。Mega 的登录态在 localStorage，不在 Cookie 里。"
+        }
         _ => "该网盘暂不支持 Cookie 登录。",
     }
 }
@@ -1470,6 +1481,7 @@ fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Pan123 => "https://user.123pan.cn/centerlogin?redirect_url=https%3A%2F%2Fyun.123pan.cn%2F%3Fnotoken%3D1&source_page=website",
         DriveKind::Weiyun => "https://www.weiyun.com/",
         DriveKind::Ctfile => "https://www.ctfile.com/login",
+        DriveKind::Mega => "https://mega.nz/login",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -1486,6 +1498,7 @@ fn cookie_placeholder(kind: DriveKind) -> &'static str {
         DriveKind::Pan123 => "authorToken=eyJ...; LoginUuid=...; （或直接粘贴 authorToken / 浏览器回传 JSON；可整行粘贴 Cookie: ...）",
         DriveKind::Weiyun => "wyctoken=...; wy_uf=2; weiyun_wx_openid=...; uid_key=...; （可整行粘贴 Cookie: ...）",
         DriveKind::Ctfile => "ctfile_session=...; ct_uid=...; ctfile_session_pref=...; （可整行粘贴 Cookie: ...）",
+        DriveKind::Mega => "sid=...; k=[...]; handle=...; （推荐直接粘贴浏览器回传的会话 JSON：{\"sid\":\"...\",\"k\":[...]}）",
         _ => "Cookie",
     }
 }
@@ -1659,6 +1672,13 @@ mod login_tests {
         assert!(c.missing.is_empty());
         let c = cookie_check(DriveKind::Ctfile, "ct_uid=fakeuid; ctfile_session_pref=1");
         assert_eq!(c.missing, vec!["ctfile_session"]);
+        // Mega：sid 与主密钥 k 都必填（只有 sid 无法解密文件树）
+        let c = cookie_check(DriveKind::Mega, "sid=fake-sid-0123456789; k=[1,2,3,4]");
+        assert!(c.missing.is_empty());
+        let c = cookie_check(DriveKind::Mega, "sid=fake-sid-0123456789");
+        assert_eq!(c.missing, vec!["k"]);
+        let c = cookie_check(DriveKind::Mega, "k=[1,2,3,4]");
+        assert_eq!(c.missing, vec!["sid"]);
     }
 
     #[test]
@@ -2491,6 +2511,12 @@ fn browser_tab_hint(kind: DriveKind) -> &'static str {
              （ctfile_session / ct_uid / ctfile_session_pref 等）并导入，无需手工复制。\n\
              也可在「Cookie」页粘贴整段 Cookie，或在「令牌」页粘贴 ctfile_session / 回传 JSON。"
         }
+        DriveKind::Mega => {
+            "Mega 为客户端端到端加密：内置窗口会打开 mega.nz/login，\n\
+             在窗口里输入邮箱 + 密码（或通行密钥/两步验证）完成登录后，自动读取 localStorage\n\
+             的会话 sid 与账户主密钥 k 并导入，无需手工复制。\n\
+             也可在「令牌」页粘贴会话 JSON（sid + k），或 `邮箱:密码` 走内置口令登录（不支持两步验证账号）。"
+        }
         _ => {
             "百度/夸克「短信登录」在网页风控组件里，纯接口走不通。\n\
              程序自带一个**只用于登录的 Chromium 内核**（不打开你系统里的浏览器），\n\
@@ -2545,6 +2571,10 @@ fn browser_footer_hint(kind: DriveKind) -> &'static str {
         DriveKind::Ctfile => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
+        }
+        DriveKind::Mega => {
+            "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
+             如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「令牌」页粘贴会话 JSON（sid + k）。"
         }
         _ => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
