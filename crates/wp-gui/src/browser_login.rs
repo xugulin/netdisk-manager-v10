@@ -109,6 +109,8 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Quark => "https://pan.quark.cn/",
         DriveKind::Guangya => "https://www.guangyapan.com/",
         DriveKind::Xunlei => "https://pan.xunlei.com/",
+        // 联通网页端需要手机短信登录，直接打开登录页（不自动点任何按钮）。
+        DriveKind::Unicom => "https://pan.wo.cn/login",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -135,6 +137,8 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         // 夸克 Cookie 登录校验要求 __kps + __uid（下载直链建议再有 __puus）
         DriveKind::Quark => &["__kps", "__uid"],
         DriveKind::Xunlei => &[],
+        // 联通网页登录态主凭证：WoCloud-Web-Token（值为带引号的 UUID）
+        DriveKind::Unicom => &["WoCloud-Web-Token"],
         _ => &[],
     }
 }
@@ -146,6 +150,7 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
         DriveKind::Baidu => d == "baidu.com" || d.ends_with(".baidu.com"),
         DriveKind::Quark => d == "quark.cn" || d.ends_with(".quark.cn"),
         DriveKind::Xunlei => d == "xunlei.com" || d.ends_with(".xunlei.com"),
+        DriveKind::Unicom => d == "wo.cn" || d.ends_with(".wo.cn"),
         _ => false,
     }
 }
@@ -308,10 +313,17 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         // 百度必须 pan 域 STOKEN（见 format_cookie_header 的说明）
         DriveKind::Baidu => "pan.baidu.com",
         DriveKind::Quark => ".quark.cn",
+        // 联通：Cookie 需在 pan.wo.cn 域下，否则页面读不到、document.cookie 也不含它
+        DriveKind::Unicom => "pan.wo.cn",
         _ => ".localhost",
     };
     for (i, key) in required_cookie_keys(kind).iter().enumerate() {
-        let value = format!("wp_acceptance_{key}");
+        // 联通的就绪判定要求 WoCloud-Web-Token 是 UUID；验收注入用固定 UUID 才能走通链路
+        let value = if kind == DriveKind::Unicom {
+            "11111111-2222-4333-8444-555555555555".to_string()
+        } else {
+            format!("wp_acceptance_{key}")
+        };
         let _ = cdp_call(
             &mut ws,
             (i + 1) as u64,
@@ -1963,6 +1975,87 @@ fn poll_xunlei_credentials(ws_url: &str) -> std::result::Result<Option<String>, 
     Ok(Some(value.to_string()))
 }
 
+/// 联通云盘网页登录态在 localStorage（`wocloudinfo` = base64(JSON 字符串(JSON 对象))、
+/// `deviceId`）与 Cookie（`WoCloud-Web-Token`）里；用 CDP Runtime.evaluate 读取并返回
+/// `{"wocloudinfo": "...", "deviceId": "...", "__cookies": "..."}`，交给适配器 `login_cookie` 解析。
+///
+/// 就绪判定放在 JS 里做（避免 Rust 侧重复实现 base64/多层 JSON 解码）：
+/// * `wocloudinfo` 解码后 `user.token` 非空且 `user.userInfo.userId` 非空；或
+/// * `WoCloud-Web-Token` Cookie 非空且 URL 解码（去引号）后是 UUID。
+/// 未就绪返回空串（Rust 侧视为 None，继续轮询）。
+fn poll_unicom_credentials(ws_url: &str) -> std::result::Result<Option<String>, String> {
+    let mut s = ws_connect(ws_url)?;
+    let expr = r#"(function(){try{
+      var raw = '';
+      try { raw = localStorage.getItem('wocloudinfo') || ''; } catch(e) { raw = ''; }
+      var obj = null;
+      function tryParse(text){
+        var cands = [];
+        try { var d = atob(text); if (d) cands.push(d); } catch(e) {}
+        cands.push(text);
+        for (var c = 0; c < cands.length; c++) {
+          var v = cands[c];
+          try {
+            for (var i = 0; i < 5; i++) {
+              if (typeof v === 'string' && (v[0] === '{' || v[0] === '"' || v[0] === '[')) {
+                v = JSON.parse(v);
+              } else { break; }
+            }
+            if (v && typeof v === 'object') { return v; }
+          } catch(e) {}
+        }
+        return null;
+      }
+      if (raw) { obj = tryParse(raw); }
+      var token = '';
+      var userId = '';
+      try {
+        if (obj && obj.user) {
+          token = obj.user.token || '';
+          if (obj.user.userInfo) { userId = obj.user.userInfo.userId || ''; }
+        }
+      } catch(e) { token = ''; userId = ''; }
+      var cookies = '';
+      try { cookies = document.cookie || ''; } catch(e) { cookies = ''; }
+      var cookieTok = '';
+      try {
+        var m = cookies.match(/(?:^|;\s*)WoCloud-Web-Token=([^;]+)/);
+        if (m) {
+          var decoded = '';
+          try { decoded = decodeURIComponent(m[1]); } catch(e) { decoded = m[1]; }
+          cookieTok = decoded.replace(/^"+|"+$/g, '').trim();
+        }
+      } catch(e) { cookieTok = ''; }
+      var uuidRe = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+      var ready = (!!token && !!userId) || uuidRe.test(cookieTok);
+      if (!ready) { return ''; }
+      var deviceId = '';
+      try { deviceId = localStorage.getItem('deviceId') || ''; } catch(e) { deviceId = ''; }
+      return JSON.stringify({wocloudinfo: raw, deviceId: deviceId, __cookies: cookies});
+    }catch(e){return '';}})()"#;
+    let result = cdp_call(
+        &mut s,
+        1,
+        "Runtime.evaluate",
+        json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
+    )?;
+    let value = result
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(value) else {
+        return Ok(None);
+    };
+    if !v.is_object() {
+        return Ok(None);
+    }
+    Ok(Some(value.to_string()))
+}
+
 /// 百度补偿导航策略：**只在登录已发生（有 BDUSS）但还缺 pan 域 STOKEN 时**导航，
 /// 且总次数有上限。登录前绝不能导航——会把用户正在填的短信/密码表单刷掉。
 fn should_nudge_pan(cookies: &[CdpCookie], nudges_done: u32) -> bool {
@@ -2127,6 +2220,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                 _ => "（在窗口内输入手机号/验证码或账号密码）",
             }
         )));
+    } else if matches!(kind, DriveKind::Unicom) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请使用手机短信登录联通云盘，成功后自动导入并回到本程序"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -2201,6 +2298,8 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                 }
                 let polled = if matches!(kind, DriveKind::Xunlei) {
                     poll_xunlei_credentials(&ws)
+                } else if matches!(kind, DriveKind::Unicom) {
+                    poll_unicom_credentials(&ws)
                 } else {
                     poll_cookies(&ws, kind)
                 };
@@ -2340,6 +2439,18 @@ mod tests {
         assert_eq!(base64_simple(b"fo"), "Zm8=");
         assert_eq!(base64_simple(b"foo"), "Zm9v");
         assert_eq!(base64_simple(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn unicom_login_url_domain_and_cookie_keys() {
+        assert_eq!(login_url(DriveKind::Unicom), "https://pan.wo.cn/login");
+        for d in ["wo.cn", ".wo.cn", "pan.wo.cn", "login.pan.wo.cn", ".pan.wo.cn"] {
+            assert!(cookie_domain_matches(DriveKind::Unicom, d), "应匹配 {d}");
+        }
+        for d in ["notwo.cn", "wo.cn.evil.com", "wocloud.cn", "xunlei.com"] {
+            assert!(!cookie_domain_matches(DriveKind::Unicom, d), "不应匹配 {d}");
+        }
+        assert_eq!(required_cookie_keys(DriveKind::Unicom), &["WoCloud-Web-Token"]);
     }
 
     #[test]

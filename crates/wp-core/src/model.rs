@@ -17,6 +17,8 @@ pub enum DriveKind {
     Guangya,
     /// 迅雷云盘（pan.xunlei.com，网页登录态）
     Xunlei,
+    /// 联通云盘（pan.wo.cn，网页登录态）
+    Unicom,
     /// 本机文件系统（用于「本机」浏览 / 跨盘对照 / 无账号演练）
     Local,
     /// 假网盘：内存样例数据，演示与测试用
@@ -24,11 +26,12 @@ pub enum DriveKind {
 }
 
 impl DriveKind {
-    pub const ALL: [DriveKind; 6] = [
+    pub const ALL: [DriveKind; 7] = [
         DriveKind::Baidu,
         DriveKind::Quark,
         DriveKind::Guangya,
         DriveKind::Xunlei,
+        DriveKind::Unicom,
         DriveKind::Local,
         DriveKind::Fake,
     ];
@@ -40,6 +43,7 @@ impl DriveKind {
             DriveKind::Quark => "quark",
             DriveKind::Guangya => "guangya",
             DriveKind::Xunlei => "xunlei",
+            DriveKind::Unicom => "unicom",
             DriveKind::Local => "local",
             DriveKind::Fake => "fake",
         }
@@ -51,6 +55,7 @@ impl DriveKind {
             DriveKind::Quark => "夸克网盘",
             DriveKind::Guangya => "光鸭云盘",
             DriveKind::Xunlei => "迅雷云盘",
+            DriveKind::Unicom => "联通云盘",
             DriveKind::Local => "本机",
             DriveKind::Fake => "演示网盘",
         }
@@ -63,6 +68,7 @@ impl DriveKind {
             DriveKind::Quark => "Q",
             DriveKind::Guangya => "G",
             DriveKind::Xunlei => "X",
+            DriveKind::Unicom => "U",
             DriveKind::Local => "L",
             DriveKind::Fake => "D",
         }
@@ -75,6 +81,7 @@ impl DriveKind {
             DriveKind::Quark => [94, 78, 240],
             DriveKind::Guangya => [24, 168, 150],
             DriveKind::Xunlei => [0, 130, 255],
+            DriveKind::Unicom => [255, 102, 0],
             DriveKind::Local => [110, 120, 135],
             DriveKind::Fake => [180, 140, 60],
         }

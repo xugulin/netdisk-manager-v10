@@ -1382,6 +1382,7 @@ impl App {
             DriveKind::Quark => wp_drive_quark::create(init),
             DriveKind::Guangya => wp_drive_guangya::create(init),
             DriveKind::Xunlei => wp_drive_xunlei::create(init),
+            DriveKind::Unicom => wp_drive_unicom::create(init),
             DriveKind::Local => wp_drive::local::create(init),
             DriveKind::Fake => wp_drive::fake::create(init),
         };
@@ -2729,14 +2730,26 @@ impl App {
                         let no_kernel = err.contains("登录内核")
                             || err.contains("找不到内置")
                             || err.contains("未找到内置");
+                        // 联通没有扫码接口：缺内核时不能切到扫码，改切 Cookie 手动入口。
+                        let is_unicom = self
+                            .slot_by_id(&drive)
+                            .map(|s| s.cfg.kind == DriveKind::Unicom)
+                            .unwrap_or(false);
                         if let Some(Dialog::Login(login)) = self.dialog.as_mut() {
                             if login.drive == drive {
                                 login.browser_busy = false;
                                 if no_kernel {
-                                    login.tab = LoginTab::Qr;
+                                    login.tab = if is_unicom {
+                                        LoginTab::Cookie
+                                    } else {
+                                        LoginTab::Qr
+                                    };
                                     login.error.clear();
-                                    login.browser_status =
-                                        "缺少内置登录内核，已自动切到扫码登录（扫码无需浏览器）".into();
+                                    login.browser_status = if is_unicom {
+                                        "缺少内置登录内核，已自动切到 Cookie 登录（可手动导入登录态）".into()
+                                    } else {
+                                        "缺少内置登录内核，已自动切到扫码登录（扫码无需浏览器）".into()
+                                    };
                                 } else {
                                     login.browser_status = err.clone();
                                     login.error = err.clone();
@@ -2744,11 +2757,18 @@ impl App {
                             }
                         }
                         if no_kernel {
-                            self.toast(
-                                ToastKind::Info,
-                                "未找到内置登录内核，已自动切到扫码登录",
-                            );
-                            self.start_qr_login(&drive);
+                            if is_unicom {
+                                self.toast(
+                                    ToastKind::Info,
+                                    "未找到内置登录内核，已自动切到 Cookie 登录",
+                                );
+                            } else {
+                                self.toast(
+                                    ToastKind::Info,
+                                    "未找到内置登录内核，已自动切到扫码登录",
+                                );
+                                self.start_qr_login(&drive);
+                            }
                         } else {
                             self.toast(ToastKind::Error, format!("内置登录窗口失败：{err}"));
                         }
@@ -3918,6 +3938,7 @@ impl App {
             let kind_key = slot.cfg.kind.slug().to_string();
             let preferred_raw = self.login_tabs.get(&kind_key).copied();
             let is_xunlei = slot.cfg.kind == DriveKind::Xunlei;
+            let is_unicom = slot.cfg.kind == DriveKind::Unicom;
             // 旧版迅雷登录方式（Qr/Password/Sms）统一映射到新版「迅雷」分类。
             let preferred = match preferred_raw {
                 Some(LoginTab::Qr) | Some(LoginTab::Password) | Some(LoginTab::Sms)
@@ -3930,7 +3951,10 @@ impl App {
             };
             let mut dlg = LoginDialog::new(id.clone());
             dlg.caps = caps;
-            let fallback = if is_xunlei {
+            // 联通网页端要手机短信登录，默认直接走内置浏览器；Cookie/Token 仍保留为手动入口。
+            let fallback = if is_unicom {
+                LoginTab::Browser
+            } else if is_xunlei {
                 LoginTab::Xunlei
             } else if caps.qr {
                 LoginTab::Qr

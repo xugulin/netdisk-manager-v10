@@ -229,3 +229,23 @@
 3. **V2 注释当"真机事实"**：`v8_3/桥/后端_*.py` 里有大量 2026-09 的真机实测结论（errno 语义、可见性延迟、风控），优先级高于文档；
 4. **对照 Rust 现状**：`grep -n "async fn" crates/wp-drive/src/lib.rs` × 各适配器实现，逐项勾选；
 5. **不臆造**：源码/HAR 都没有的接口，宁可标 ❌ 也不猜参数——宁可少功能，不可假功能。
+
+## 6. 联通云盘（2026-12-30 新增，`crates/wp-drive-unicom/`）
+
+> 本节的完整协议细节见 [联通云盘适配器](联通云盘适配器.md)；这里只列与统一 `Drive` trait 的对照。
+
+| 能力 | 联通云盘 | 说明 |
+|---|---|---|
+| 登录 | ✅ 内置浏览器（默认）/ Cookie / 令牌 | 网页端无扫码/短信 API；短信登录由内置浏览器承载 |
+| 账号信息 / 容量 | ✅ | `GET /api/bff/member/info/call/card` + 登录态 `wocloudinfo` |
+| 列目录 / stat / 建目录 / 重命名 / 删除 / 移动 / 复制 | ✅ / ✅ / ✅ / ✅ / ✅ / ✅ / ✅ | `QueryAllFiles` / `CreateDirectory` / `RenameFileOrDirectory` / `DeleteFile` / `MoveFile` / `CopyFile` |
+| 搜索 | ✅ | `SearchFile`（全盘搜索；索引异步） |
+| 分类浏览 | ✅ | `QueryTypeFiles`，`fileType` 1 图片 / 2 视频 / 3 音乐 / 4 文档 / 5 其他 |
+| 上传 | ✅ | `GetZoneInfo` + `upload2C`，8MB 分片、最后一片可达 16MB |
+| 下载 / 直链 | ✅ | `GetDownloadUrl` → `hydownload.pan.wo.cn` 直接 GET |
+| 分享：创建 / 列表 / 取消 | ✅ / ✅ / ✅ | `ShareFile` / `AllShareFileList` / `CancelOrDelShareFile` |
+| 分享校验 / 转存 | ✅ / 🟡 | `QueryShareInfo` + `ShareFileDetail`（clientSecret）/ `ReceiveShare`；转存别人分享未用第二账号正向验证，自己转自己返回 8008 |
+| 回收站：列表 / 恢复 / 彻底删除 / 清空 | ✅ / ✅ / ✅ / 🟡 | `QueryRecycleData` / `ReductionRecycleData` / `DeleteRecycleData` / `EmptyRecycleData`；清空逻辑与网页一致，未单独压测 |
+| 上传记录 | ✅ | `QueryUploadLog` |
+| 缩略图 | ✅ | 条目 `thumbUrl` 直链 |
+| 云添加（离线下载/BT） | ❌ | 网页端无对应接口 |
