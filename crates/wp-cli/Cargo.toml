@@ -28,6 +28,7 @@ wp-drive-mega.workspace = true
 wp-drive-alipan.workspace = true
 wp-drive-tianyi.workspace = true
 wp-drive-onedrive.workspace = true
+wp-drive-uc.workspace = true
 wp-stream.workspace = true
 wp-transfer.workspace = true
 reqwest.workspace = true

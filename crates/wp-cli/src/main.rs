@@ -120,6 +120,7 @@ fn real_main() -> i32 {
         DriveKind::Alipan => wp_drive_alipan::create(init),
         DriveKind::Tianyi => wp_drive_tianyi::create(init),
         DriveKind::OneDrive => wp_drive_onedrive::create(init),
+        DriveKind::Uc => wp_drive_uc::create(init),
         DriveKind::Local => wp_drive::local::create(init),
         DriveKind::Fake => wp_drive::fake::create(init),
     };

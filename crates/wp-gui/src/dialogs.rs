@@ -66,6 +66,7 @@ fn drive_kind_desc(kind: DriveKind) -> &'static str {
         DriveKind::Alipan => "扫码 / 手机号登录（内置浏览器，自动采集 localStorage.token）+ 令牌；可多实例",
         DriveKind::Tianyi => "手机短信/扫码登录（内置浏览器，自动导入登录态）+ Cookie；可多实例",
         DriveKind::OneDrive => "微软账号登录（内置浏览器，支持密码/验证码/Authenticator 2FA，自动导入令牌）+ 令牌 / Cookie；可多实例",
+        DriveKind::Uc => "手机号 / 密码 / 微信扫码登录（内置浏览器，自动导入登录态）+ Cookie；可多实例",
         DriveKind::Local => "浏览与传输本机文件；单实例（已有则直接切换）",
         DriveKind::Fake => "内存演示数据、无需登录；用于界面与传输演练",
     }
@@ -1162,6 +1163,11 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                          access_token=…; refresh_token=… 键值文本、裸 Graph access_token（EwB…）或裸 refresh_token（M.…）。\n\
                          推荐直接用内置浏览器完成微软账号登录（支持 2FA），成功后自动解出令牌并导入。"
                     }
+                    DriveKind::Uc => {
+                        "UC网盘令牌登录：粘贴整段 Cookie（含 __puus、__kps、__uid、__kp），\
+                         与「Cookie」标签等效；__puus 是必需会话凭证。\n\
+                         可用内置浏览器完成手机号/密码/微信扫码登录后自动导入，无需手工复制。"
+                    }
                     _ => {
                         "光鸭令牌登录：可粘贴 access token，也可粘贴登录接口返回的 JSON（含 access_token/refresh_token）。"
                     }
@@ -1450,6 +1456,8 @@ fn cookie_required(kind: DriveKind) -> (&'static [&'static str], &'static [&'sta
         DriveKind::Tianyi => (&["COOKIE_LOGIN_USER"], &[]),
         // OneDrive：登录态是 OAuth 令牌（Graph access_token + refresh_token），不是浏览器 Cookie
         DriveKind::OneDrive => (&["access_token"], &[]),
+        // UC 网盘：__puus 是会话语凭证（列表/下载/分享都要）；__kps/__uid 建议随浏览器登录一起带
+        DriveKind::Uc => (&["__puus"], &[]),
         _ => (&[], &[]),
     }
 }
@@ -1498,6 +1506,9 @@ fn cookie_howto(kind: DriveKind) -> &'static str {
         DriveKind::OneDrive => {
             "获取：直接用「内置浏览器」完成微软账号登录（支持 Authenticator 2FA），程序会自动解出令牌导入；也可在「令牌」页粘贴登录回传 JSON、access_token=…; refresh_token=… 或裸令牌。"
         }
+        DriveKind::Uc => {
+            "获取：浏览器登录 drive.uc.cn → F12 → Application → Cookies → 复制整行 Cookie（__puus 必需，__kps/__kp/__uid 建议一起带）；也可直接用「内置浏览器」自动导入。"
+        }
         _ => "该网盘暂不支持 Cookie 登录。",
     }
 }
@@ -1520,6 +1531,7 @@ fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Alipan => "https://www.alipan.com/sign/in",
         DriveKind::Tianyi => "https://cloud.189.cn/web/login.html",
         DriveKind::OneDrive => "https://onedrive.live.com/login",
+        DriveKind::Uc => "https://drive.uc.cn/",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -1540,6 +1552,7 @@ fn cookie_placeholder(kind: DriveKind) -> &'static str {
         DriveKind::Alipan => "{\"access_token\":\"...\",\"refresh_token\":\"...\",\"token_type\":\"Bearer\"}（localStorage.token 整段 JSON；或 Bearer 头）",
         DriveKind::Tianyi => "COOKIE_LOGIN_USER=...; JSESSIONID=...; （可整行粘贴 Cookie: ...）",
         DriveKind::OneDrive => "access_token=EwB...; refresh_token=M.C...; （或直接改用「令牌」页粘贴登录回传 JSON）",
+        DriveKind::Uc => "__puus=...; __kps=...; __uid=...; __kp=...; ctoken=...; （可整行粘贴 Cookie: ...）",
         _ => "Cookie",
     }
 }
@@ -1741,6 +1754,15 @@ mod login_tests {
         assert!(c.missing.is_empty());
         let c = cookie_check(DriveKind::OneDrive, "refresh_token=M.Cfake-refresh-token");
         assert_eq!(c.missing, vec!["access_token"]);
+        // UC网盘：__puus 是必需会话凭证；__kps/__uid 不强制（服务端判定）
+        let c = cookie_check(
+            DriveKind::Uc,
+            "__puus=fake-session; __kps=kk; __uid=uu; __kp=kk; ctoken=ct",
+        );
+        assert!(c.missing.is_empty());
+        assert_eq!(c.count, 5);
+        let c = cookie_check(DriveKind::Uc, "__kps=kk; __uid=uu");
+        assert_eq!(c.missing, vec!["__puus"]);
     }
 
     #[test]
@@ -2597,6 +2619,12 @@ fn browser_tab_hint(kind: DriveKind) -> &'static str {
              登录成功进入 OneDrive 主页后，程序自动从页面 MSAL 缓存解出 Graph 令牌与回收站令牌并导入。\n\
              也可在「令牌」页粘贴 login-cookie JSON、access_token / refresh_token。"
         }
+        DriveKind::Uc => {
+            "UC网盘网页端使用手机号 / 密码 / 微信扫码登录：内置窗口会打开 drive.uc.cn，\n\
+             在窗口里完成登录（含可能出现的滑块/验证码）后，自动读取登录 Cookie\n\
+             （__puus / __kps / __uid / __kp 等）并导入，无需手工复制。\n\
+             也可在「Cookie」页粘贴整段 Cookie（__puus 必需）。"
+        }
         _ => {
             "百度/夸克「短信登录」在网页风控组件里，纯接口走不通。\n\
              程序自带一个**只用于登录的 Chromium 内核**（不打开你系统里的浏览器），\n\
@@ -2667,6 +2695,10 @@ fn browser_footer_hint(kind: DriveKind) -> &'static str {
         DriveKind::OneDrive => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「令牌」页粘贴 access_token / refresh_token 手动导入。"
+        }
+        DriveKind::Uc => {
+            "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
+             如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
         }
         _ => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\

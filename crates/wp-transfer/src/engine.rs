@@ -2312,6 +2312,7 @@ fn default_instance_concurrency(kind: DriveKind) -> usize {
         DriveKind::Alipan => 4,
         DriveKind::Tianyi => 4,
         DriveKind::OneDrive => 4,
+        DriveKind::Uc => 4,
         DriveKind::Baidu => 4,
         DriveKind::Quark => 4,
         DriveKind::Local | DriveKind::Fake => 16,

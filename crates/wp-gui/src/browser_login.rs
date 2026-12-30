@@ -137,6 +137,8 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         // OneDrive：直接打开登录页（登录表单在 odc.officeapps.live.com 的 iframe 里；
         // 微软账号 2FA 可能在新标签页打开，登录后进入 onedrive.live.com 主页）。
         DriveKind::OneDrive => "https://onedrive.live.com/login",
+        // UC 网盘：打开登录页（CAS：UC 账号密码 / 手机号 / 微信扫码），登录后跳 /list。
+        DriveKind::Uc => "https://drive.uc.cn/",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -191,6 +193,8 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         // OneDrive 登录态主凭证是 OAuth 令牌（Graph access_token + refresh_token，存 MSAL 缓存），
         // 由专用 `poll_onedrive_credentials` 解出；这里列出会话 Cookie `FedAuth` 作为「已登录」标记。
         DriveKind::OneDrive => &["FedAuth"],
+        // UC 网盘：__puus 是会话凭证（非 HttpOnly）；__kps/__uid 用于确认登录态完整
+        DriveKind::Uc => &["__puus", "__kps", "__uid"],
         _ => &[],
     }
 }
@@ -248,6 +252,7 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
                 || d == "microsoftonline.com"
                 || d.ends_with(".microsoftonline.com")
         }
+        DriveKind::Uc => d == "uc.cn" || d.ends_with(".uc.cn"),
         _ => false,
     }
 }
@@ -432,6 +437,8 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         DriveKind::Tianyi => "cloud.189.cn",
         // OneDrive：会话 Cookie 在 onedrive.live.com 域下
         DriveKind::OneDrive => "onedrive.live.com",
+        // UC 网盘：__puus/__kps/__uid 在 .uc.cn 域下（drive.uc.cn 可读）
+        DriveKind::Uc => ".uc.cn",
         _ => ".localhost",
     };
     if kind == DriveKind::Alipan {
@@ -3077,6 +3084,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请登录微软账号（OneDrive；可能需要在新标签页完成 Authenticator/验证码确认），进入 OneDrive 主页后自动导入登录态"
         )));
+    } else if matches!(kind, DriveKind::Uc) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请在窗口内完成 UC 网盘登录（手机号/密码/微信扫码，按页面提示过滑块/验证码），成功后自动导入并回到本程序"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -3517,6 +3528,21 @@ mod tests {
         // 主凭证是 OAuth 令牌；FedAuth 只是会话已建立的标记
         assert_eq!(required_cookie_keys(DriveKind::OneDrive), &["FedAuth"]);
         assert!(!poll_onedrive_credentials("ws://127.0.0.1:1/none").is_ok());
+    }
+
+    #[test]
+    fn uc_login_url_domain_and_cookie_keys() {
+        assert_eq!(login_url(DriveKind::Uc), "https://drive.uc.cn/");
+        for d in ["uc.cn", ".uc.cn", "drive.uc.cn", ".drive.uc.cn", "pc-api.uc.cn", "api.open.uc.cn"] {
+            assert!(cookie_domain_matches(DriveKind::Uc, d), "应匹配 {d}");
+        }
+        for d in ["notuc.cn", "uc.cn.evil.com", "quark.cn", "baidu.com", "139.com"] {
+            assert!(!cookie_domain_matches(DriveKind::Uc, d), "不应匹配 {d}");
+        }
+        assert_eq!(
+            required_cookie_keys(DriveKind::Uc),
+            &["__puus", "__kps", "__uid"]
+        );
     }
 
     #[test]

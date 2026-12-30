@@ -314,3 +314,26 @@
 | 缩略图 | ✅ | 列表 `$expand=thumbnails` + `GET items/{id}/thumbnails`（mediap URL，无需 Authorization） |
 | 云添加（离线下载/BT） | ❌ | OneDrive 无此功能 |
 | 其它 | — | 令牌跨用 401（Graph token ≠ 隐式令牌）；refresh_token 轮换；个人保管库作为普通目录出现；AAD 组织账号未适配 |
+
+## 8. UC网盘（2026-12-31 新增，`crates/wp-drive-uc/`）
+
+> 完整协议细节见 [UC网盘适配器](UC网盘适配器.md)；这里只列与统一 `Drive` trait 的对照。
+> 真机验证（内置浏览器登录后真实账号 E2E）：列目录/stat/建目录/重命名/删除/移动/复制、小文件+5MiB 多分片上传、直链、下载逐字节一致、搜索、分类、缩略图、分享创建/列表/解析/取消、回收站列表/恢复/彻底删除。
+
+| 能力 | UC网盘 | 说明 |
+|---|---|---|
+| 登录 | ✅ 内置浏览器（默认）/ Cookie | `drive.uc.cn` 网页登录（CAS：手机号/密码/微信扫码，真实网页处理验证码）；采集 `__puus/__kps/__kp/__uid/__ktd`；无公开扫码 API（`qr=false`） |
+| 账号信息 / 容量 | ✅ | `GET pc-api.uc.cn/1/clouddrive/member`（`total_capacity/use_capacity/member_type`）+ `GET drive.uc.cn/account/info`（nickname/uid）；`NORMAL` 不显示会员 |
+| 列目录 / stat / 建目录 / 重命名 / 删除 / 移动 / 复制 | ✅ ×7 | `file/sort`、`file`、`file/rename`、`file/delete {action_type:2}`、`file/move {action_type:1}`、`file/copy`（网页未暴露，真机可用） |
+| 搜索 | ✅ | `GET file/search?q=...&_is_hl=1`（可选 `pdir_fid` + 本地二次过滤） |
+| 分类浏览 | 🟡 | `GET file/category?cat=video\|document\|audio\|image\|bt`；`app/other/all` 无对应值 → `Unsupported` |
+| 上传 | ✅ | `file/upload/pre`（4MiB 分片，`upload_url=http://pds.uc.cn`+`bucket=ul-sz` → `https://ul-sz.pds.uc.cn`）→ `update/hash` → 每片 `upload/auth`（`X-Oss-Hash-Ctx`）→ OSS PUT → `upload/finish`；真机 3.7KB 单片 + 5.25MB 2 片通过 |
+| 下载 / 直链 | ✅ | `POST file/download`（客户端 UA）→ `dl-pc-sz-cf.pds.uc.cn` 签名直链；直链请求带 Cookie+`Referer: https://drive.uc.cn/`；403 刷新 `__puus` 重试；23018 走 `file/v2/play` HLS 兜底（未触发） |
+| 分享：创建 / 列表 / 取消 | ✅ / ✅ / ✅ | `POST share`（`url_type 1公开/2私密`、`expired_type 1永久/2/3/4/5/7`）→ task → `POST share/password` 回查；`GET share/mypage/detail`；`POST share/delete {share_ids}` + 回查 |
+| 分享校验 / 转存 | ✅ / 🟡 | `POST share/sharepage/token` → `POST share/sharepage/v2/detail`（`data.detail_info.share/list`）→ `POST share/sharepage/save`（`fid_list`+`fid_token_list` 成对来自 `share_fid_token`）；同账号转存被 `41017` 拒绝，异账号未正向验证 |
+| 回收站：列表 / 恢复 / 彻底删除 / 清空 | ✅ / ✅ / ✅ / 🟡 | `file/recycle/list` / `recover`（`only_recycle:false`）/ `remove`（`select_mode:2`）/ 清空 `remove {select_mode:1,record_list:[]}`（网页 clearAll；真机未清空真实回收站）；**恢复语义：进入 `/文件恢复/<YYYYMMDD>/`，非原路径** |
+| 上传记录 | ❌ | 只有 `download/list`（下载记录），非上传记录 |
+| 缩略图 | ✅ | 条目 `thumbnail/big_thumbnail/preview_url`；真机 URL 指向 `pc-api.uc.cn/file/video/thumbnail?fid=...`，需会话 Cookie |
+| 云添加（离线下载/BT） | ❌ | `offline/download/*` 需 `X-U-Content-Encoding: wg` + 前端加密 body，未逆清不伪造 |
+| 深度回收站 | ❌ | `file/deep_recycle/*` 不接入 |
+| 视频播放 | 🟡 | `file/v2/play` 仅作 23018 下载兜底，未做播放器验证 |
