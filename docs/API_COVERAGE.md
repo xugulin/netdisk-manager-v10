@@ -293,3 +293,24 @@
 | 缩略图 | ✅ | 列表/搜索项 `thumbnail` CDN 直链（GET 200；无需登录头） |
 | 云添加（离线下载/BT） | ❌ | 网页端无对应接口 |
 | 其它 | — | 会员等级走 member/business 域未接入（`vip` 留空）；`/v2/file/get_path` 等未使用；目录内分类查询按 bundle 逆向未单独验证 |
+
+## 8. OneDrive（2026-12-31 新增，`crates/wp-drive-onedrive/`）
+
+> 本节的完整协议细节见 [OneDrive 适配器](OneDrive适配器.md)；这里只列与统一 `Drive` trait 的对照。
+
+| 能力 | OneDrive | 说明 |
+|---|---|---|
+| 登录 | ✅ 内置浏览器（默认）/ 令牌 / Cookie（键值形态） | 网页版登录态是 **MSAL.js v5 加密令牌缓存**（非业务 Cookie）；GUI 在页面内用 WebCrypto 解出 Graph `access_token` + `refresh_token` + OneDrive 隐式令牌（`onedrive_implicit.access`）；2FA 由真实微软页面处理 |
+| 账号信息 / 容量 | ✅ | Graph `GET /me` + `GET /me/drive?$select=id,driveType,quota,owner`（`quota.total/used/remaining`） |
+| 列目录 / stat / 建目录 / 重命名 / 删除 / 移动 / 复制 | ✅ / ✅ / ✅ / ✅ / ✅ / ✅ / ✅ | Graph `root/children`（`@odata.nextLink` 翻页）、`root:/{path}`、`POST …/children`、`PATCH items/{id}`、`DELETE items/{id}`、`POST items/{id}/copy`（异步 monitor 轮询） |
+| 搜索 | ✅ | `GET /me/drive/root/search(q='…')` / `GET /me/drive/items/{id}/search(q='…')`（索引异步；新建条目有延迟） |
+| 分类浏览 | ❌ | Graph 个人版没有按类型聚合接口（网页分类走内部 GraphQL），如实 `Unsupported` |
+| 上传 | ✅ | ≤4 MiB 简单 `PUT …/content`；>4 MiB `createUploadSession` + 10 MiB 分块（320 KiB 对齐）；0 字节实测 `201` |
+| 下载 / 直链 | ✅ | `GET items/{id}/content` → `302` 到 `download.aspx?…&tempauth=…`（约 1 小时，Range/206，无需 Authorization）；下载复用 wp-net |
+| 分享：创建 / 列表 / 取消 | ✅ / 🟡 本地记录 / ✅ | `POST items/{id}/createLink`（view + anonymous → `1drv.ms` 短链）；取消 = `DELETE items/{id}/permissions/{perm}`；列表只覆盖本程序创建过的链接（Graph 无全盘分享列表接口） |
+| 分享校验 / 转存 | ❌ / ❌ | 未实现（`caps=false`，如实 `Unsupported`） |
+| 回收站：列表 / 恢复 / 彻底删除 / 清空 | ✅ / ✅ / ✅ / ✅（清空未真机执行） | **非 Graph**：需 OneDrive 隐式令牌调 `my.microsoftpersonalcontent.com/_api/v2.1/sites/<host>,<siteId>,<webId>/recyclebin/items`；`restore`/`delete` 参数名 `ids`（207/204） |
+| 上传记录 | ❌ | 网页/Graph 个人版无该接口 |
+| 缩略图 | ✅ | 列表 `$expand=thumbnails` + `GET items/{id}/thumbnails`（mediap URL，无需 Authorization） |
+| 云添加（离线下载/BT） | ❌ | OneDrive 无此功能 |
+| 其它 | — | 令牌跨用 401（Graph token ≠ 隐式令牌）；refresh_token 轮换；个人保管库作为普通目录出现；AAD 组织账号未适配 |

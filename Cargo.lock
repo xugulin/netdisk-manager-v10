@@ -5378,6 +5378,7 @@ dependencies = [
  "wp-drive-gdrive",
  "wp-drive-guangya",
  "wp-drive-mega",
+ "wp-drive-onedrive",
  "wp-drive-pan123",
  "wp-drive-pikpak",
  "wp-drive-quark",
@@ -5575,6 +5576,23 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
+ "url",
+ "wp-core",
+ "wp-drive",
+ "wp-net",
+]
+
+[[package]]
+name = "wp-drive-onedrive"
+version = "1.0.9"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
  "tokio",
  "url",
  "wp-core",
@@ -5783,6 +5801,7 @@ dependencies = [
  "wp-drive-gdrive",
  "wp-drive-guangya",
  "wp-drive-mega",
+ "wp-drive-onedrive",
  "wp-drive-pan123",
  "wp-drive-pikpak",
  "wp-drive-quark",

@@ -34,6 +34,7 @@ wp-drive-ctfile.workspace = true
 wp-drive-mega.workspace = true
 wp-drive-alipan.workspace = true
 wp-drive-tianyi.workspace = true
+wp-drive-onedrive.workspace = true
 wp-transfer.workspace = true
 wp-media.workspace = true
 wp-media-mpv.workspace = true

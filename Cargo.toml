@@ -19,6 +19,7 @@ members = [
     "crates/wp-drive-mega",
     "crates/wp-drive-alipan",
     "crates/wp-drive-tianyi",
+    "crates/wp-drive-onedrive",
     "crates/wp-transfer",
     "crates/wp-media",
     "crates/wp-media-mpv",
@@ -57,6 +58,7 @@ wp-drive-ctfile = { path = "crates/wp-drive-ctfile" }
 wp-drive-mega = { path = "crates/wp-drive-mega" }
 wp-drive-alipan = { path = "crates/wp-drive-alipan" }
 wp-drive-tianyi = { path = "crates/wp-drive-tianyi" }
+wp-drive-onedrive = { path = "crates/wp-drive-onedrive" }
 wp-transfer = { path = "crates/wp-transfer" }
 wp-media = { path = "crates/wp-media" }
 wp-media-mpv = { path = "crates/wp-media-mpv" }

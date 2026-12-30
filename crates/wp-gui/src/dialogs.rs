@@ -65,6 +65,7 @@ fn drive_kind_desc(kind: DriveKind) -> &'static str {
         DriveKind::Mega => "网页登录（内置浏览器，自动导入 sid + 主密钥）+ 会话 JSON / 邮箱:密码；可多实例",
         DriveKind::Alipan => "扫码 / 手机号登录（内置浏览器，自动采集 localStorage.token）+ 令牌；可多实例",
         DriveKind::Tianyi => "手机短信/扫码登录（内置浏览器，自动导入登录态）+ Cookie；可多实例",
+        DriveKind::OneDrive => "微软账号登录（内置浏览器，支持密码/验证码/Authenticator 2FA，自动导入令牌）+ 令牌 / Cookie；可多实例",
         DriveKind::Local => "浏览与传输本机文件；单实例（已有则直接切换）",
         DriveKind::Fake => "内存演示数据、无需登录；用于界面与传输演练",
     }
@@ -1156,6 +1157,11 @@ fn login(app: &mut App, ctx: &egui::Context, d: &mut LoginDialog) -> bool {
                          或浏览器登录回传 JSON（cookies / login_user）。\n\
                          可用内置浏览器完成登录后自动导入，无需手工复制。"
                     }
+                    DriveKind::OneDrive => {
+                        "OneDrive 令牌登录：可粘贴浏览器登录回传 JSON（含 access_token / refresh_token / onedrive_token）、\
+                         access_token=…; refresh_token=… 键值文本、裸 Graph access_token（EwB…）或裸 refresh_token（M.…）。\n\
+                         推荐直接用内置浏览器完成微软账号登录（支持 2FA），成功后自动解出令牌并导入。"
+                    }
                     _ => {
                         "光鸭令牌登录：可粘贴 access token，也可粘贴登录接口返回的 JSON（含 access_token/refresh_token）。"
                     }
@@ -1442,6 +1448,8 @@ fn cookie_required(kind: DriveKind) -> (&'static [&'static str], &'static [&'sta
         DriveKind::Alipan => (&[], &[]),
         // 天翼云盘：COOKIE_LOGIN_USER（HttpOnly，cloud.189.cn 域）是唯一必需凭证
         DriveKind::Tianyi => (&["COOKIE_LOGIN_USER"], &[]),
+        // OneDrive：登录态是 OAuth 令牌（Graph access_token + refresh_token），不是浏览器 Cookie
+        DriveKind::OneDrive => (&["access_token"], &[]),
         _ => (&[], &[]),
     }
 }
@@ -1487,6 +1495,9 @@ fn cookie_howto(kind: DriveKind) -> &'static str {
         DriveKind::Tianyi => {
             "获取：浏览器登录 cloud.189.cn → F12 → Application → Cookies → cloud.189.cn 域 → 复制 COOKIE_LOGIN_USER 与 JSESSIONID；也可在「令牌」页粘贴整段 Cookie 或回传 JSON。"
         }
+        DriveKind::OneDrive => {
+            "获取：直接用「内置浏览器」完成微软账号登录（支持 Authenticator 2FA），程序会自动解出令牌导入；也可在「令牌」页粘贴登录回传 JSON、access_token=…; refresh_token=… 或裸令牌。"
+        }
         _ => "该网盘暂不支持 Cookie 登录。",
     }
 }
@@ -1508,6 +1519,7 @@ fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Mega => "https://mega.nz/login",
         DriveKind::Alipan => "https://www.alipan.com/sign/in",
         DriveKind::Tianyi => "https://cloud.189.cn/web/login.html",
+        DriveKind::OneDrive => "https://onedrive.live.com/login",
         _ => "https://pan.baidu.com/",
     }
 }
@@ -1527,6 +1539,7 @@ fn cookie_placeholder(kind: DriveKind) -> &'static str {
         DriveKind::Mega => "sid=...; k=[...]; handle=...; （推荐直接粘贴浏览器回传的会话 JSON：{\"sid\":\"...\",\"k\":[...]}）",
         DriveKind::Alipan => "{\"access_token\":\"...\",\"refresh_token\":\"...\",\"token_type\":\"Bearer\"}（localStorage.token 整段 JSON；或 Bearer 头）",
         DriveKind::Tianyi => "COOKIE_LOGIN_USER=...; JSESSIONID=...; （可整行粘贴 Cookie: ...）",
+        DriveKind::OneDrive => "access_token=EwB...; refresh_token=M.C...; （或直接改用「令牌」页粘贴登录回传 JSON）",
         _ => "Cookie",
     }
 }
@@ -1720,6 +1733,14 @@ mod login_tests {
         assert!(c.missing.is_empty());
         let c = cookie_check(DriveKind::Tianyi, "JSESSIONID=fake-jsessionid");
         assert_eq!(c.missing, vec!["COOKIE_LOGIN_USER"]);
+        // OneDrive：access_token（Graph OAuth 令牌）是必填项
+        let c = cookie_check(
+            DriveKind::OneDrive,
+            "access_token=EwBfake-graph-token; refresh_token=M.Cfake-refresh-token",
+        );
+        assert!(c.missing.is_empty());
+        let c = cookie_check(DriveKind::OneDrive, "refresh_token=M.Cfake-refresh-token");
+        assert_eq!(c.missing, vec!["access_token"]);
     }
 
     #[test]
@@ -2570,6 +2591,12 @@ fn browser_tab_hint(kind: DriveKind) -> &'static str {
              （COOKIE_LOGIN_USER / JSESSIONID）并导入，无需手工复制。\n\
              也可在「Cookie」页粘贴整段 Cookie，或在「令牌」页粘贴 COOKIE_LOGIN_USER / 回传 JSON。"
         }
+        DriveKind::OneDrive => {
+            "OneDrive 使用微软账号登录：内置窗口会打开 onedrive.live.com/login，\n\
+             在窗口里完成登录（密码 / 验证码 / Authenticator 2FA；可能需要在新标签页确认 2FA）。\n\
+             登录成功进入 OneDrive 主页后，程序自动从页面 MSAL 缓存解出 Graph 令牌与回收站令牌并导入。\n\
+             也可在「令牌」页粘贴 login-cookie JSON、access_token / refresh_token。"
+        }
         _ => {
             "百度/夸克「短信登录」在网页风控组件里，纯接口走不通。\n\
              程序自带一个**只用于登录的 Chromium 内核**（不打开你系统里的浏览器），\n\
@@ -2636,6 +2663,10 @@ fn browser_footer_hint(kind: DriveKind) -> &'static str {
         DriveKind::Tianyi => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
              如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「Cookie」或「令牌」页手动导入登录态。"
+        }
+        DriveKind::OneDrive => {
+            "登录内核只随本程序使用（独立临时配置，关闭后清理）。\
+             如窗口打不开，请检查程序目录下的「登录内核」是否完整；也可用「令牌」页粘贴 access_token / refresh_token 手动导入。"
         }
         _ => {
             "登录内核只随本程序使用（独立临时配置，关闭后清理）。\

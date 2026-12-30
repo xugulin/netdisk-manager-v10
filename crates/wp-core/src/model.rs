@@ -39,6 +39,8 @@ pub enum DriveKind {
     Alipan,
     /// 天翼云盘（cloud.189.cn，网页登录态）
     Tianyi,
+    /// 微软 OneDrive（onedrive.live.com，个人账号，Graph API）
+    OneDrive,
     /// 本机文件系统（用于「本机」浏览 / 跨盘对照 / 无账号演练）
     Local,
     /// 假网盘：内存样例数据，演示与测试用
@@ -46,7 +48,7 @@ pub enum DriveKind {
 }
 
 impl DriveKind {
-    pub const ALL: [DriveKind; 17] = [
+    pub const ALL: [DriveKind; 18] = [
         DriveKind::Baidu,
         DriveKind::Quark,
         DriveKind::Guangya,
@@ -62,6 +64,7 @@ impl DriveKind {
         DriveKind::Mega,
         DriveKind::Alipan,
         DriveKind::Tianyi,
+        DriveKind::OneDrive,
         DriveKind::Local,
         DriveKind::Fake,
     ];
@@ -84,6 +87,7 @@ impl DriveKind {
             DriveKind::Mega => "mega",
             DriveKind::Alipan => "alipan",
             DriveKind::Tianyi => "tianyi",
+            DriveKind::OneDrive => "onedrive",
             DriveKind::Local => "local",
             DriveKind::Fake => "fake",
         }
@@ -106,6 +110,7 @@ impl DriveKind {
             DriveKind::Mega => "Mega",
             DriveKind::Alipan => "阿里云盘",
             DriveKind::Tianyi => "天翼云盘",
+            DriveKind::OneDrive => "OneDrive",
             DriveKind::Local => "本机",
             DriveKind::Fake => "演示网盘",
         }
@@ -129,6 +134,7 @@ impl DriveKind {
             DriveKind::Mega => "K",
             DriveKind::Alipan => "A",
             DriveKind::Tianyi => "T",
+            DriveKind::OneDrive => "O",
             DriveKind::Local => "L",
             DriveKind::Fake => "D",
         }
@@ -152,6 +158,7 @@ impl DriveKind {
             DriveKind::Mega => [217, 39, 61],
             DriveKind::Alipan => [255, 106, 0],
             DriveKind::Tianyi => [0, 102, 204],
+            DriveKind::OneDrive => [0, 120, 212],
             DriveKind::Local => [110, 120, 135],
             DriveKind::Fake => [180, 140, 60],
         }

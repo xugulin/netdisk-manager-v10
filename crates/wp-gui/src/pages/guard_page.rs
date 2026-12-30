@@ -28,6 +28,7 @@ fn kind_options() -> Vec<(String, String, DriveKind)> {
         ("mega".into(), "Mega".into(), DriveKind::Mega),
         ("alipan".into(), "阿里云盘".into(), DriveKind::Alipan),
         ("tianyi".into(), "天翼云盘".into(), DriveKind::Tianyi),
+        ("onedrive".into(), "OneDrive".into(), DriveKind::OneDrive),
     ]
 }
 

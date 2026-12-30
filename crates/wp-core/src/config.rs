@@ -330,6 +330,7 @@ impl Default for AppConfig {
                 DriveConfig::new("mega", DriveKind::Mega, "Mega"),
                 DriveConfig::new("alipan", DriveKind::Alipan, "阿里云盘"),
                 DriveConfig::new("tianyi", DriveKind::Tianyi, "天翼云盘"),
+                DriveConfig::new("onedrive", DriveKind::OneDrive, "OneDrive"),
                 DriveConfig::new("local", DriveKind::Local, "本机"),
                 DriveConfig::new("demo", DriveKind::Fake, "演示网盘"),
             ],
