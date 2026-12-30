@@ -113,6 +113,10 @@ pub fn login_url(kind: DriveKind) -> &'static str {
         DriveKind::Unicom => "https://pan.wo.cn/login",
         // 移动云盘：打开 web 首页；未登录时页面自动展示短信登录框。
         DriveKind::Yidong => "https://yun.139.com/w/#/",
+        // 123云盘：直接打开登录页（用户给的链接）；登录成功后自动跳回 yun.123pan.cn。
+        DriveKind::Pan123 => {
+            "https://user.123pan.cn/centerlogin?redirect_url=https%3A%2F%2Fyun.123pan.cn%2F%3Fnotoken%3D1&source_page=website"
+        }
         _ => "https://pan.baidu.com/",
     }
 }
@@ -143,6 +147,9 @@ pub fn required_cookie_keys(kind: DriveKind) -> &'static [&'static str] {
         DriveKind::Unicom => &["WoCloud-Web-Token"],
         // 移动云盘主凭证：cookie `authorization`（Basic base64("pc:手机号:auth_token")，非 HttpOnly）
         DriveKind::Yidong => &["authorization"],
+        // 123云盘主凭证在 localStorage（authorToken JWT + LoginUuid），不依赖 Cookie；
+        // 就绪判定由 poll_pan123_credentials 读 localStorage 完成。
+        DriveKind::Pan123 => &[],
         _ => &[],
     }
 }
@@ -156,6 +163,14 @@ pub fn cookie_domain_matches(kind: DriveKind, domain: &str) -> bool {
         DriveKind::Xunlei => d == "xunlei.com" || d.ends_with(".xunlei.com"),
         DriveKind::Unicom => d == "wo.cn" || d.ends_with(".wo.cn"),
         DriveKind::Yidong => d == "139.com" || d.ends_with(".139.com"),
+        DriveKind::Pan123 => {
+            d == "123pan.cn"
+                || d.ends_with(".123pan.cn")
+                || d == "123pan.com"
+                || d.ends_with(".123pan.com")
+                || d == "123278.com"
+                || d.ends_with(".123278.com")
+        }
         _ => false,
     }
 }
@@ -322,6 +337,8 @@ fn inject_test_cookies(port: u16, kind: DriveKind) -> bool {
         DriveKind::Unicom => "pan.wo.cn",
         // 移动云盘：登录态 Cookie 在 yun.139.com 域下
         DriveKind::Yidong => "yun.139.com",
+        // 123云盘：业务页在 yun.123pan.cn（登录态实际在 localStorage，此处仅为兼容钩子）
+        DriveKind::Pan123 => "yun.123pan.cn",
         _ => ".localhost",
     };
     for (i, key) in required_cookie_keys(kind).iter().enumerate() {
@@ -2123,6 +2140,57 @@ fn poll_yidong_credentials(ws_url: &str) -> std::result::Result<Option<String>, 
     Ok(Some(value.to_string()))
 }
 
+/// 123云盘网页登录态采集：登录成功后 `authorToken`（Bearer JWT）与 `LoginUuid` 存在
+/// **localStorage**（不是 Cookie）；`sso-token` Cookie 可作兜底。
+///
+/// 就绪判定：localStorage 有 `authorToken`（或 `accessToken`/`sso-token` Cookie），且页面已离开
+/// `/centerlogin`（登录成功后自动跳回 yun.123pan.cn）。未就绪返回空串，Rust 侧继续轮询。
+fn poll_pan123_credentials(ws_url: &str) -> std::result::Result<Option<String>, String> {
+    let mut s = ws_connect(ws_url)?;
+    let expr = r#"(function(){try{
+      var token = '';
+      var uuid = '';
+      try { token = localStorage.getItem('authorToken') || localStorage.getItem('accessToken') || ''; } catch(e) { token = ''; }
+      try { uuid = localStorage.getItem('LoginUuid') || ''; } catch(e) { uuid = ''; }
+      var cookies = '';
+      try { cookies = document.cookie || ''; } catch(e) { cookies = ''; }
+      if (!token) {
+        var m = cookies.match(/(?:^|;\s*)sso-token=([^;]*)/);
+        if (m) { try { token = decodeURIComponent(m[1]); } catch(e) { token = m[1]; } }
+      }
+      token = String(token || '').replace(/^"+|"+$/g, '');
+      if (token.length < 20) { return ''; }
+      var path = '';
+      try { path = String(location.pathname || ''); } catch(e) { path = ''; }
+      if (path.indexOf('centerlogin') >= 0 || path.indexOf('/login') === 0) { return ''; }
+      var name = '';
+      try { name = localStorage.getItem('nickName') || localStorage.getItem('username') || ''; } catch(e) { name = ''; }
+      name = String(name || '').replace(/^"+|"+$/g, '');
+      return JSON.stringify({authorToken: token, LoginUuid: uuid, cookies: cookies, nickName: name});
+    }catch(e){return '';}})()"#;
+    let result = cdp_call(
+        &mut s,
+        1,
+        "Runtime.evaluate",
+        json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
+    )?;
+    let value = result
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(value) else {
+        return Ok(None);
+    };
+    if !v.is_object() {
+        return Ok(None);
+    }
+    Ok(Some(value.to_string()))
+}
+
 /// 百度补偿导航策略：**只在登录已发生（有 BDUSS）但还缺 pan 域 STOKEN 时**导航，
 /// 且总次数有上限。登录前绝不能导航——会把用户正在填的短信/密码表单刷掉。
 fn should_nudge_pan(cookies: &[CdpCookie], nudges_done: u32) -> bool {
@@ -2295,6 +2363,10 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请使用手机短信登录移动云盘（yun.139.com），成功后自动导入并回到本程序"
         )));
+    } else if matches!(kind, DriveKind::Pan123) {
+        sink(BrowserLoginEvent::Started(format!(
+            "已打开内置登录窗口（{ver}）：请在窗口内登录 123 云盘（扫码/短信/密码均可），成功后自动导入并回到本程序"
+        )));
     } else {
         sink(BrowserLoginEvent::Started(format!(
             "已打开内置登录窗口（{ver}）：请在里面完成登录（短信/扫码/密码均可），完成后再回到本程序"
@@ -2373,6 +2445,8 @@ LocalNetworkAccessChecks,LocalNetworkAccessPermission"
                     poll_unicom_credentials(&ws)
                 } else if matches!(kind, DriveKind::Yidong) {
                     poll_yidong_credentials(&ws)
+                } else if matches!(kind, DriveKind::Pan123) {
+                    poll_pan123_credentials(&ws)
                 } else {
                     poll_cookies(&ws, kind)
                 };
@@ -2536,6 +2610,22 @@ mod tests {
             assert!(!cookie_domain_matches(DriveKind::Yidong, d), "不应匹配 {d}");
         }
         assert_eq!(required_cookie_keys(DriveKind::Yidong), &["authorization"]);
+    }
+
+    #[test]
+    fn pan123_login_url_domain_and_cookie_keys() {
+        assert_eq!(
+            login_url(DriveKind::Pan123),
+            "https://user.123pan.cn/centerlogin?redirect_url=https%3A%2F%2Fyun.123pan.cn%2F%3Fnotoken%3D1&source_page=website"
+        );
+        for d in ["123pan.cn", ".123pan.cn", "yun.123pan.cn", "user.123pan.cn", "123pan.com", "api.123278.com"] {
+            assert!(cookie_domain_matches(DriveKind::Pan123, d), "应匹配 {d}");
+        }
+        for d in ["not123pan.cn", "123pan.cn.evil.com", "139.com", "baidu.com"] {
+            assert!(!cookie_domain_matches(DriveKind::Pan123, d), "不应匹配 {d}");
+        }
+        // 123云盘登录态在 localStorage（authorToken/LoginUuid），没有必填 Cookie
+        assert!(required_cookie_keys(DriveKind::Pan123).is_empty());
     }
 
     #[test]
