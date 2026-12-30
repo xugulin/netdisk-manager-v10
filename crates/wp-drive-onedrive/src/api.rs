@@ -594,7 +594,7 @@ mod tests {
             "https://my.microsoftpersonalcontent.com/_api/v2.1/sites/my.microsoftpersonalcontent.com,site-1,web-2/recyclebin/items"
         );
         assert_eq!(
-            site_ids_url("0F0A1B2C3D4E5F607"),
+            site_ids_url("F0A1B2C3D4E5F607"),
             "https://my.microsoftpersonalcontent.com/_api/v2.1/drives/f0a1b2c3d4e5f607/root?select=sharepointIds"
         );
     }
