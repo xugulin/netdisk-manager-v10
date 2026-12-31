@@ -728,6 +728,8 @@ pub struct App {
     pub cfg_path: PathBuf,
     pub drives: Vec<DriveSlot>,
     pub active: usize,
+    /// 顶栏第 2 行（网盘实例标签）实测高度：实例多时会换行，下一帧据此自动调整顶栏高度。
+    pub topbar_tabs_h: f32,
     pub page: Page,
     pub browse: HashMap<String, BrowseState>,
     pub transfer: TransferEngine,
@@ -1023,6 +1025,7 @@ impl App {
             cfg_path,
             drives,
             active,
+            topbar_tabs_h: 28.0,
             page,
             browse: HashMap::new(),
             transfer,
@@ -3359,8 +3362,9 @@ impl eframe::App for App {
 
         if !player_fullscreen {
             // ── 顶栏：网盘导航 + 账号区
+            // 高度随第 2 行实例标签的换行数自适应（至少 88，与原先单行一致）。
             egui::Panel::top("topbar")
-                .exact_size(88.0)
+                .exact_size((60.0 + self.topbar_tabs_h.clamp(26.0, 480.0)).max(88.0))
                 .frame(
                     egui::Frame::NONE
                         .fill(self.theme.nav_bg)
@@ -3932,16 +3936,17 @@ impl App {
             },
         );
         ui.add_space(2.0);
-        // 第 2 行：网盘实例单开一行（实例极多时在窗口右边界裁剪，不换行、不覆盖第一行）。
-        ui.allocate_ui_with_layout(
-            egui::vec2(full_w, 28.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                let clip = ui.clip_rect().intersect(ui.max_rect());
-                ui.set_clip_rect(clip);
-                self.topbar_drives(ui);
-            },
-        );
+        // 第 2 行：网盘实例标签（实例多时自动换行，全部可见；换行使行高变化，下一帧顶栏自动增高）。
+        // 立即 request_repaint，避免增高前的那一帧把新行裁掉。
+        let row = ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            self.topbar_drives(ui);
+        });
+        let used_h = row.response.rect.height();
+        if (used_h - self.topbar_tabs_h).abs() > 0.5 {
+            self.topbar_tabs_h = used_h.clamp(26.0, 480.0);
+            ui.ctx().request_repaint();
+        }
     }
 
     pub fn open_login_dialog(&mut self) {
