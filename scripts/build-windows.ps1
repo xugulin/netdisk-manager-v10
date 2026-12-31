@@ -1,4 +1,4 @@
-﻿# Windows 10/11 构建脚本（PowerShell）：产出单文件 exe（绿色版）。
+# Windows 10/11 构建脚本（PowerShell）：产出单文件 exe（绿色版）。
 #
 # 用法（在项目根目录打开 PowerShell）：
 #   powershell -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
@@ -13,6 +13,13 @@ param(
   [switch]$Portable
 )
 $ErrorActionPreference = "Stop"
+# 统一编码：cargo / cargo metadata 以 UTF-8 输出；PowerShell 5.1 默认按控制台代码页(GBK)
+# 解码，会把中文工程路径（如 E:\我的项目\网盘管理V10）解成乱码。调用原生程序前先改 UTF-8。
+try {
+  $utf8 = New-Object System.Text.UTF8Encoding($false)
+  [Console]::OutputEncoding = $utf8
+  $OutputEncoding = $utf8
+} catch {}
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $root
 
@@ -26,8 +33,14 @@ if ($Debug) {
 # 用 cargo metadata 解析真实产物路径（尊重 CARGO_TARGET_DIR）
 $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
 $mode = if ($Debug) { "debug" } else { "release" }
-$bin = Join-Path $meta.target_directory (Join-Path $mode "网盘管理.exe")
-if (-not (Test-Path $bin)) { throw "构建产物不存在：$bin" }
+$targetDir = $meta.target_directory
+if (-not (Test-Path -LiteralPath $targetDir)) {
+  # 兜底：个别环境下 cargo metadata 的中文路径仍被错误解码，回退到默认 target 目录
+  $fallback = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
+  if (Test-Path -LiteralPath $fallback) { $targetDir = $fallback }
+}
+$bin = Join-Path $targetDir (Join-Path $mode "网盘管理.exe")
+if (-not (Test-Path -LiteralPath $bin)) { throw "构建产物不存在：$bin" }
 Write-Host "==> 产物：$bin" -ForegroundColor Green
 Get-Item $bin | Format-List Length, FullName
 
@@ -59,8 +72,8 @@ if ($Portable) {
   $out = $stage
   New-Item -ItemType Directory -Path $out -Force | Out-Null
   Copy-Item $bin (Join-Path $out "网盘管理.exe")
-  $cli = Join-Path $meta.target_directory (Join-Path $mode "wp-cli.exe")
-  if (Test-Path $cli) { Copy-Item $cli (Join-Path $out "wp-cli.exe") }
+  $cli = Join-Path $targetDir (Join-Path $mode "wp-cli.exe")
+  if (Test-Path -LiteralPath $cli) { Copy-Item $cli (Join-Path $out "wp-cli.exe") }
   Copy-Item "docs" (Join-Path $out "docs") -Recurse -ErrorAction SilentlyContinue
   Copy-Item "README.md" $out -ErrorAction SilentlyContinue
   if (Test-Path "assets/icons") {
