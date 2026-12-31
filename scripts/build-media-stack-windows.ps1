@@ -1,4 +1,4 @@
-# 构建 vendor media-stack（LGPL libmpv）—— Windows x86_64
+﻿# 构建 vendor media-stack（LGPL libmpv）—— Windows x86_64
 #
 # 状态：**结构级脚本**（本机 Linux 无法执行/实测 Windows 构建）。默认只打印步骤；
 #       加 `-Run` 时在装好 MSYS2 的 Windows 机器上实际执行（CI 也用它）。

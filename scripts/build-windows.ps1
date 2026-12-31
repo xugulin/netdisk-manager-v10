@@ -1,4 +1,4 @@
-# Windows 10/11 构建脚本（PowerShell）：产出单文件 exe（绿色版）。
+﻿# Windows 10/11 构建脚本（PowerShell）：产出单文件 exe（绿色版）。
 #
 # 用法（在项目根目录打开 PowerShell）：
 #   powershell -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
@@ -26,7 +26,7 @@ if ($Debug) {
 # 用 cargo metadata 解析真实产物路径（尊重 CARGO_TARGET_DIR）
 $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
 $mode = if ($Debug) { "debug" } else { "release" }
-$bin = Join-Path $meta.target_directory (Join-Path $mode "\u7f51\u76d8\u7ba1\u7406.exe")
+$bin = Join-Path $meta.target_directory (Join-Path $mode "网盘管理.exe")
 if (-not (Test-Path $bin)) { throw "构建产物不存在：$bin" }
 Write-Host "==> 产物：$bin" -ForegroundColor Green
 Get-Item $bin | Format-List Length, FullName

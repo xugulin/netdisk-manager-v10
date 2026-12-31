@@ -1,4 +1,4 @@
-# Windows 播放链路验证（W1–W7 清单自动/半自动）—— 输出 PASS/FAIL JSON
+﻿# Windows 播放链路验证（W1–W7 清单自动/半自动）—— 输出 PASS/FAIL JSON
 #
 # 对照 docs/PLAYER_WINDOWS_ANGLE.md §5 的 W1–W7：
 #   W1 GL 上下文 = EGL/ANGLE（半自动：有 -GlRendererLog 则自动判，否则要求人工确认）
