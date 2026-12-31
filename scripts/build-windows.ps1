@@ -1,4 +1,4 @@
-# Windows 10/11 构建脚本（PowerShell）：产出单文件 exe（绿色版）。
+﻿# Windows 10/11 构建脚本（PowerShell）：产出单文件 exe（绿色版）。
 #
 # 用法（在项目根目录打开 PowerShell）：
 #   powershell -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
